@@ -1,0 +1,43 @@
+SBP UPDATED PRUDENTIAL REGULATIONS FOR SME FINANCING (cover date 16 July 2026)
+
+Source: https://www.sbp.org.pk/assets/documents/laws_regulations/Updated_Prudential_Regulations_for_SME_Financing-July_16_2026.pdf
+
+Note: the cover says 16 July 2026 but a footnote refers to PRs issued 6 November 2026. Check the latest SBP circular before relying on it.
+
+
+
+SME definitions by annual sales turnover: Micro up to PKR 30 million; Small above PKR 30 million to PKR 400 million; Medium above PKR 400 million to PKR 2,000 million. A micro, small or medium enterprise up to 5 years old is a start-up.
+
+Per party exposure limit (R-5): micro and small enterprises up to PKR 100 million; medium enterprises up to PKR 500 million, funded and non-funded, from one bank or all banks, DFIs and microfinance banks together. Liquid assets under perfected lien may be deducted.
+
+Application (R-6): banks use the PBA standardized application form, give a document checklist at application, and offer digital forms.
+
+Clean financing (R-9): exposure secured only by personal guarantees cannot exceed PKR 50 million per SME, excluding the sponsor's consumer clean limits.
+
+Security and margin (R-13): all facilities except clean financing must be secured. Margins follow each bank's policy.
+
+Processing time (R-16): applications with complete KYC and financial data must be processed within 15 working days.
+
+Credit scoring (R-15): models may use transaction and cash flow data, bank account activity, digital supply chain data and other verifiable alternate data.
+
+Credit information (R-7): every credit proposal, including renewals and restructurings, needs a current credit report from e-CIB or a licensed bureau. An SME with overdue payments may still be financed if the reasons are documented.
+
+Related parties (R-11): banks cannot lend to an SME in which their directors, shareholders holding 5 percent or more, the CEO, their families or related parties are interested, unless the law allows it.
+
+Disclosure (R-12): financing terms must be given in English and Urdu. Charge documents may stay in their legal language but the borrower must be briefed on key obligations.
+
+Digital onboarding (R-14): onboarding is to be end-to-end digital. Data collected at account opening must be reused and data available from authorized third parties must not be asked from the applicant. GPS, geo-tagging and video KYC may verify owners and premises. E-agreements and digital documents must be accepted. Banks must offer Digital Supply Chain Financing.
+
+Classification (R-17): Substandard is 90 or more days overdue with 25 percent provision; Doubtful is 180 or more days with 50 percent; Loss is one year or more, or trade bills unpaid 180 days after due date, with 100 percent.
+
+Forced Sale Value benefit (R-17, Annexure II): mortgaged property counts at 75, 60, 45, 30 and 20 percent in years 1 to 5; plant and machinery at 30, 20 and 10 percent in years 1 to 3; pledged stock at 40 percent in years 1 to 3. Hypothecated assets and second or floating charges do not qualify.
+
+Restructuring (R-18): a non-performing loan keeps its classification unless at least 10 percent is recovered in cash and terms are met for 6 months. Rescheduling must not be used to avoid classification. Restructured borrowers are not barred from fresh credit.
+
+General measures (R-19): banks must run a credit proposal tracking system giving each application a unique serial number and status updates, report gender-wise SME data, and run an SME helpline and digital complaint system linked to the Sunwai portal.
+
+SME strategy (R-1): bank boards approve a five-year SME strategy covering target sectors, women-led enterprises, income estimation models for applicants with limited credit history, and non-financial advisory through fintech partners.
+
+
+
+SMEConnect (SBP press release 29 Oct 2026): SBP's portal for SME financing applications to banks and DFIs; applicants can track status and see reasons for rejection.
