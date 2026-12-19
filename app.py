@@ -763,15 +763,15 @@ def book_category(text):
             return cat
     return "Uncategorised"
 
-def prep_image(data, max_side=1800):
+def prep_image(data, max_side=1024):
     img = Image.open(io.BytesIO(data)).convert("RGB")
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=82)
+    img.save(buf, "JPEG", quality=70)
     return buf.getvalue()
 
-def groq_vision(image_bytes, prompt, max_tokens=4000, system=None):
-    """Call Groq vision model with retries and without wasting tokens on thinking."""
+def groq_vision(image_bytes, prompt, max_tokens=2000, system=None):
+    """Call Groq vision model within free-tier TPM limits."""
     key = secret("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY is missing in Secrets")
@@ -783,7 +783,7 @@ def groq_vision(image_bytes, prompt, max_tokens=4000, system=None):
     for model in dict.fromkeys(models):
         for attempt in range(3):
             try:
-                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": max_tokens}
+                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 2200)}
                 if "qwen" in model.lower():
                     kwargs["reasoning_effort"] = "none"
                 reply = Groq(api_key=key).chat.completions.create(**kwargs)
@@ -793,13 +793,10 @@ def groq_vision(image_bytes, prompt, max_tokens=4000, system=None):
                 last = e
                 text = str(e).lower()
                 if "rate" in text or "429" in text or "503" in text or "timeout" in text:
-                    time.sleep(10 * (attempt + 1))
+                    time.sleep(5 * (attempt + 1))
                     continue
                 break
     raise last
-
-    raise last
-
 def vision_text(image_bytes):
     """Read an image of a khata page, receipt, statement or balance sheet."""
     return groq_vision(image_bytes, "Transcribe ALL text and numbers in this business record exactly as written, "
