@@ -730,7 +730,7 @@ BOOK_RULES = [
 ]
 FINANCE_WORDS = r"mark-?up|finance charge|bank charge|interest|profit paid|loan profit|سود"
 _URDU_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-VISION_MODELS = ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+VISION_MODELS = ["qwen/qwen3.8-27b"]
 
 def to_number(value):
     if value is None:
@@ -770,8 +770,8 @@ def prep_image(data, max_side=1800):
     img.save(buf, "JPEG", quality=82)
     return buf.getvalue()
 
-def groq_vision(image_bytes, prompt, max_tokens=3500, system=None):
-    """Call a Groq vision model, trying the configured model first, then the known alternatives."""
+def groq_vision(image_bytes, prompt, max_tokens=4000, system=None):
+    """Call Groq vision model with retries and without wasting tokens on thinking."""
     key = secret("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY is missing in Secrets")
@@ -781,18 +781,23 @@ def groq_vision(image_bytes, prompt, max_tokens=3500, system=None):
         {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]
     last = None
     for model in dict.fromkeys(models):
-        try:
-            reply = Groq(api_key=key).chat.completions.create(model=model, temperature=0, messages=messages,
-                                                              max_completion_tokens=max_tokens)
-            return reply.choices[0].message.content or ""
-        except Exception as e:
-            last = e
-            text = str(e).lower()
-            if "rate" in text or "429" in text:
-                time.sleep(20)
-                continue
-            if not any(w in text for w in ("not found", "decommission", "does not exist", "deprecated", "model")):
-                raise
+        for attempt in range(3):
+            try:
+                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": max_tokens}
+                if "qwen" in model.lower():
+                    kwargs["reasoning_effort"] = "none"
+                reply = Groq(api_key=key).chat.completions.create(**kwargs)
+                content = reply.choices[0].message.content or ""
+                return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            except Exception as e:
+                last = e
+                text = str(e).lower()
+                if "rate" in text or "429" in text or "503" in text or "timeout" in text:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+                break
+    raise last
+
     raise last
 
 def vision_text(image_bytes):
