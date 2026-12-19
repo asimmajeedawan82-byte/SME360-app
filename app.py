@@ -5,12 +5,15 @@ Private software. All rights reserved by the owner.
 import base64, datetime as dt, hashlib, hmac, io, json, os, re, secrets, threading, time, uuid
 from html import escape
 
+import zipfile
+
 import numpy as np
 import plotly.graph_objects as go
 import requests
 import streamlit as st
 import faiss
 from pypdf import PdfReader
+from PIL import Image
 from scipy.sparse import hstack
 from sklearn.feature_extraction.text import TfidfVectorizer
 from cryptography.fernet import Fernet
@@ -60,6 +63,12 @@ FUNDING = [("tax_paid", "Income tax paid"), ("drawings", "Owner drawings / divid
            ("capital", "New capital introduced"), ("loan_new", "New long-term loan received"),
            ("loan_repaid", "Long-term loan repaid"), ("c_stb", "Closing running finance balance"),
            ("cpltd", "Loan instalments due in next 12 months")]
+
+ASSET_FIELDS = [(f"{p}_{k}", f"{label}: {t}") for k, (label, *_) in ASSETS.items()
+                for p, t in (("cost", "opening cost"), ("accdep", "opening depreciation"), ("add", "additions"))]
+EXTRACT_FIELDS = dict(OPENING + TRADING + CLOSING + FUNDING + ASSET_FIELDS +
+                      [("stated_capital", "Owner's capital / equity at the start, if the document states it")])
+UPLOAD_TYPES = ["pdf", "jpg", "jpeg", "png", "webp", "bmp", "gif", "xlsx", "xlsm", "csv", "tsv", "txt", "md", "json", "docx"]
 
 # ───────────────────────── 2. SECURE STORAGE ─────────────────────────
 class Store:
@@ -199,10 +208,11 @@ def login_screen(db):
                     db.update(lambda d: d["users"].setdefault(u, record))
                     st.success("Account created. Please sign in.")
 
-def access_level(company, user):
-    if user == "admin" or company["owner"] == user:
+def access_level(company, user, role=""):
+    """owner / editor / viewer. An Admin can view (not edit) every business so support and audit are possible."""
+    if company["owner"] == user:
         return "owner"
-    return company["access"].get(user)
+    return company["access"].get(user) or ("viewer" if role == "Admin" else None)
 
 # ───────────────────────── 4. ACCOUNTING ENGINE ─────────────────────────
 def compute(d):
@@ -275,7 +285,7 @@ def next_opening(d):
     o = {"cash": r["cash"], "ar": r["ar"], "inv": r["inv"], "oca": r["oca"], "ap": r["ap"],
          "ocl": r["ocl"], "taxp": r["taxp"], "stb": r["stb"], "ltl": r["ltl"],
          "c_inv": r["inv"], "c_ar": r["ar"], "c_oca": r["oca"], "c_ap": r["ap"], "c_ocl": r["ocl"],
-         "c_stb": r["stb"], "cpltd": r["cpltd"], "tax_rate": d.get("tax_rate", 29)}
+         "c_stb": r["stb"], "cpltd": r["cpltd"], "tax_rate": d.get("tax_rate", 0)}
     for k in ASSETS:
         o[f"cost_{k}"], o[f"accdep_{k}"] = r["fa"][k]["cost"], r["fa"][k]["accdep"]
         o[f"rate_{k}"] = d.get(f"rate_{k}", ASSETS[k][1] * 100)
@@ -555,20 +565,124 @@ def ai(system, prompt):
         st.error(f"AI service is busy or unavailable. Please retry in a minute. ({type(e).__name__})")
         return None
 
-def khata_to_inputs(text):
-    fields = dict(TRADING + CLOSING + [f for f in FUNDING])
-    reply = ai("You total single-entry khata books of Pakistani businesses (English, Urdu or Roman Urdu; "
-               "'udhaar' means credit, 'lakh'=100000, 'crore'=10000000). Reply with ONLY a JSON object of "
-               f"period totals in PKR using these keys: {json.dumps(fields)}. Omit keys with no evidence. "
-               "Never invent figures. Money received from udhaar customers is not a new sale.", text)
-    if not reply:
-        return {}
+def parse_json_object(reply):
     try:
-        found = json.loads(reply[reply.index("{"):reply.rindex("}") + 1])
-        return {k: float(v) for k, v in found.items() if k in fields and float(v) >= 0}
-    except (ValueError, TypeError):
+        return json.loads(reply[reply.index("{"):reply.rindex("}") + 1])
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+def khata_to_inputs(text, label=""):
+    """Read figures out of khata text or a document. Returns ({key: value}, {key: evidence})."""
+    reply = ai("You read business records of Pakistani SMEs (khata, ledgers, bank statements, balance sheets, "
+               "invoices; English, Urdu or Roman Urdu; 'udhaar' means credit, 'lakh'=100000, 'crore'=10000000). "
+               "Reply with ONLY a JSON object: {\"values\": {key: number}, \"evidence\": {key: \"short quote or "
+               "line from the text\"}}. Use ONLY these keys (meaning in brackets): "
+               f"{json.dumps(EXTRACT_FIELDS)}. "
+               "RULES: keys 'cash','ar','inv','oca','ap','ocl','taxp','stb','ltl' are OPENING balances "
+               "(brought forward, start of period, previous year closing). Keys starting 'c_' and 'c_stb' are "
+               "CLOSING balances (end of period, stock in hand today). Opening stock is NOT closing stock. "
+               "Totals for the whole period in PKR, plain numbers. Omit any key with no evidence in the text. "
+               "Never invent, estimate or calculate figures that are not written. Do not fill income tax unless "
+               "a tax payment or payable is written. Money received from udhaar customers is not a new sale.",
+               f"{('Source: ' + label + chr(10)) if label else ''}{text}")
+    if not reply:
+        return {}, {}
+    found = parse_json_object(reply)
+    if not isinstance(found, dict):
         st.error("The AI could not read those entries. Try one entry per line with amounts.")
-        return {}
+        return {}, {}
+    vals = found.get("values", found) if isinstance(found.get("values", found), dict) else {}
+    evidence = found.get("evidence", {}) if isinstance(found.get("evidence"), dict) else {}
+    out = {}
+    for k, v in vals.items():
+        try:
+            v = float(str(v).replace(",", ""))
+        except (ValueError, TypeError):
+            continue
+        if k in EXTRACT_FIELDS and (v >= 0 or k == "cash"):
+            out[k] = v
+    return out, {k: str(evidence.get(k, ""))[:120] for k in out}
+
+def vision_text(image_bytes):
+    """Read an image of a khata page, receipt, statement or balance sheet with a Groq vision model."""
+    key = secret("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is missing")
+    img = Image.open(io.BytesIO(image_bytes))
+    img = img.convert("RGB")
+    img.thumbnail((1600, 1600))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=80)
+    url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    reply = Groq(api_key=key).chat.completions.create(
+        model=secret("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"), temperature=0,
+        max_completion_tokens=2500,
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": "Transcribe ALL text and numbers in this business record exactly as written, "
+                                     "line by line (tables as rows separated by ' | '). Do not summarise or guess."},
+            {"type": "image_url", "image_url": {"url": url}}]}])
+    return reply.choices[0].message.content or ""
+
+MAX_FILE = 8_000_000
+
+def file_to_text(name, data):
+    """Return (text, note). Handles PDF (text or scanned), images, Excel, CSV, Word and plain text."""
+    ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+    if len(data) > MAX_FILE:
+        return "", "over 8 MB, skipped"
+    try:
+        if ext == "pdf":
+            reader = PdfReader(io.BytesIO(data))
+            text = "\n".join(p.extract_text() or "" for p in reader.pages[:40])
+            if len(text.strip()) >= 40:
+                return text, ""
+            parts = []  # scanned PDF: read the page pictures
+            for page in reader.pages[:6]:
+                for im in list(page.images)[:2]:
+                    parts.append(vision_text(im.data))
+            return "\n".join(parts), "" if parts else "no readable text or pictures"
+        if ext in ("jpg", "jpeg", "png", "webp", "bmp", "gif"):
+            return vision_text(data), ""
+        if ext in ("xlsx", "xlsm"):
+            from openpyxl import load_workbook
+            wb, lines = load_workbook(io.BytesIO(data), data_only=True, read_only=True), []
+            for ws in wb.worksheets[:6]:
+                lines.append(f"[Sheet {ws.title}]")
+                for row in ws.iter_rows(max_row=300, values_only=True):
+                    cells = ["" if c is None else str(c) for c in row]
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+            return "\n".join(lines), ""
+        if ext == "docx":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                xml = z.read("word/document.xml").decode("utf-8", errors="ignore")
+            xml = re.sub(r"</w:p>|</w:tr>", "\n", re.sub(r"</w:tc>", " | ", xml))
+            return re.sub(r"<[^>]+>", "", xml), ""
+        if ext in ("csv", "tsv", "txt", "md", "json"):
+            return data.decode("utf-8", errors="ignore"), ""
+    except Exception as e:
+        return "", f"could not be read ({type(e).__name__})"
+    return "", "file type not supported"
+
+def extract_from_files(files):
+    """Read every uploaded file, ask the AI for figures, merge. Returns (values, evidence, messages, names)."""
+    merged, evidence, msgs, names = {}, {}, [], []
+    for f in files:
+        text, note = file_to_text(f.name, f.getvalue())
+        if not text.strip():
+            msgs.append(f"{f.name}: {note or 'nothing readable found'}")
+            continue
+        vals, ev = khata_to_inputs(text[:11000], f.name)
+        if not vals:
+            msgs.append(f"{f.name}: no figures found")
+            continue
+        for k, v in vals.items():
+            if k in merged and abs(merged[k] - v) > 0.5:
+                msgs.append(f"{EXTRACT_FIELDS[k]}: {f.name} says {v:,.0f}, an earlier file said {merged[k]:,.0f}. Check it.")
+            merged[k] = v
+            evidence[k] = f"{f.name}: {ev.get(k, '')}".strip(": ")
+        names.append(f.name)
+    return merged, evidence, msgs, names
 
 def figures_text(r, x):
     """Compact, anonymous summary sent to the AI (no names or tax numbers)."""
@@ -695,6 +809,8 @@ def bank_ready_score(records):
     v = {n: val for _, n, val, *_ in ratios(r)}
     meets = lambda name, low: v[name] is not None and v[name] >= low
     gaps = gap_check(d)
+    broken = [detail for _, status, detail in integrity(d) if status == "fail"]
+    gaps = broken + gaps
     gearing_ok = r["equity"] > 0 and v["Debt to equity"] <= 1.5
     cover = v["Debt service cover"]
     no_debt_profit = cover is None and r["ebitda"] > 0
@@ -712,6 +828,8 @@ def bank_ready_score(records):
     ]
     total = sum(p[1] for p in parts)
     grade = "Ready to discuss with a bank" if total >= 75 else "Nearly ready" if total >= 50 else "Needs work"
+    if broken:  # a score on figures that do not reconcile would mislead
+        total, grade = min(total, 40), "Review figures first: checks failed"
     return total, grade, parts, gaps
 
 def score_rows(total, grade, parts):
@@ -872,6 +990,47 @@ def bars_3d(labels, series):
     return fig
 
 # ───────────────────────── 11. PAGES ─────────────────────────
+def integrity(d):
+    """Accuracy checks on one period. Returns [(check, 'ok' | 'warn' | 'fail', detail)]. Plain rules, no AI."""
+    g = lambda k: float(d.get(k, 0) or 0)
+    r = compute(d)
+    out = []
+    diff = r["assets"] - r["eq_liab"]
+    out.append(("Balance sheet balances", "ok" if abs(diff) < 1 else "fail",
+                f"Assets {money(r['assets'])} = equity and liabilities {money(r['eq_liab'])}." if abs(diff) < 1
+                else f"Balance sheet is out by {money(diff)}."))
+    # direct-method cash: built from receipts and payments, independent of stock and depreciation
+    receipts = (r["sales"] - (g("c_ar") - g("ar")) + g("other_income") + g("disp_proceeds")
+                + g("capital") + g("loan_new") + (g("c_stb") - g("stb")))
+    payments = (g("purchases") - (g("c_ap") - g("ap")) + g("direct") + g("admin") + g("selling")
+                - (g("c_ocl") - g("ocl")) + (g("c_oca") - g("oca")) + g("finance") + g("tax_paid")
+                + g("drawings") + g("loan_repaid") + r["additions"])
+    direct = g("cash") + receipts - payments
+    out.append(("Closing cash agrees with receipts and payments", "ok" if abs(direct - r["cash"]) < 1 else "fail",
+                f"Opening cash {money(g('cash'))} + receipts - payments = {money(direct)}; cash flow statement shows {money(r['cash'])}."
+                if abs(direct - r["cash"]) >= 1 else f"Closing cash {money(r['cash'])} proved two ways."))
+    used = []
+    if abs(r["open_inv"] - g("inv")) < 0.5 and abs(r["cash_open"] - g("cash")) < 0.5:
+        used.append(f"opening stock {money(g('inv'))} (in cost of sales) and opening cash {money(g('cash'))} (in cash flow)")
+    out.append(("Opening balances are used", "ok" if used else "fail",
+                "Used: " + used[0] + f"; receivables {money(g('ar'))}, payables {money(g('ap'))}; opening capital worked out as {money(r['open_capital'])}."
+                if used else "Opening stock or cash did not carry into the statements."))
+    stated = g("stated_capital")
+    if stated:
+        gap = abs(stated - r["open_capital"])
+        out.append(("Opening capital agrees with your own figure", "ok" if gap <= max(1000, abs(stated) * 0.01) else "warn",
+                    f"Your capital {money(stated)}; opening assets less liabilities {money(r['open_capital'])}."
+                    + ("" if gap <= max(1000, abs(stated) * 0.01) else " Check opening stock, receivables, payables and cash.")))
+    rate = g("tax_rate")
+    out.append(("Income tax provision", "ok" if rate == 0 or r["pbt"] <= 0 else "warn",
+                "No tax provision made (rate 0%). Add a rate only if your tax adviser confirms it." if rate == 0
+                else f"Provision {money(r['tax'])} = {rate:g}% of profit before tax {money(r['pbt'])}. This is YOUR assumption, please confirm it."))
+    if r["cash"] < -0.5:
+        out.append(("Cash is not negative", "warn", f"Cash works out at {money(r['cash'])}: a sale, loan or capital is probably missing."))
+    if r["equity"] < 0:
+        out.append(("Owner's equity is positive", "warn", f"Equity is {money(r['equity'])}: liabilities exceed assets."))
+    return out
+
 def page_companies(db, user):
     st.header("🏢 My businesses")
     info = db.data["users"][user]
@@ -920,6 +1079,12 @@ def page_companies(db, user):
                     db.update(lambda d, cid=cid: d["companies"].pop(cid, None))
                     st.rerun()
 
+def show_integrity(d):
+    icons = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
+    with st.expander("🧾 Accuracy checks on these figures", expanded=any(s != "ok" for _, s, _ in integrity(d))):
+        for label, status, detail in integrity(d):
+            st.markdown(f"{icons[status]} **{label}**: {detail}")
+
 def page_entry(db, cid, co, can_edit):
     st.header("📝 Data entry")
     if not can_edit:
@@ -944,21 +1109,54 @@ def page_entry(db, cid, co, can_edit):
         start = next_opening(periods[max(earlier)])
         st.success(f"Opening balances carried forward from {max(earlier)}.")
     else:
-        start = {"tax_rate": 29, **{f"rate_{k}": v[1] * 100 for k, v in ASSETS.items()}}
+        start = {"tax_rate": 0, **{f"rate_{k}": v[1] * 100 for k, v in ASSETS.items()}}
         st.info("First period: enter your best estimate of what the business owned and owed at the start. "
                 "Opening capital is worked out for you.")
 
-    with st.expander("📒 Have only a khata? Paste entries and let AI total them"):
-        st.caption("The text is sent to Groq for processing. Leave out names, CNIC and phone numbers.")
-        text = st.text_area("Khata entries", key=f"khata_{cid}",
-                            placeholder="Naqad bikri 4.5 lakh\nUdhaar sale Rs 2,80,000\nMaal khareeda 5 lakh\nDukan kiraya 60000")
-        if st.button("Total my khata", key=f"kb_{cid}") and text.strip():
-            st.session_state[f"ai_{cid}"] = khata_to_inputs(text)
+    n = st.session_state.get(f"upn_{cid}", 0)
+    with st.expander("📎 Upload documents or paste a khata: SME 360 fills the form for you", expanded=not editing):
+        st.caption("Browse for PDF, photos (JPG, PNG), Excel, CSV, Word or text files: khata pages, bank statements, "
+                   "old balance sheets, stock lists. Files are sent to Groq to read the figures. Leave out CNIC and "
+                   "phone numbers. Nothing is saved until you press Save below.")
+        files = st.file_uploader("Browse files or drag them here (click ✕ on a file to remove it)",
+                                 type=UPLOAD_TYPES, accept_multiple_files=True, key=f"entry_up_{cid}_{n}")
+        text = st.text_area("Or type or paste khata entries", key=f"khata_{cid}",
+                            placeholder="Shuru ka maal 1 lakh\nShuru ka cash 50,000\nNaqad bikri 4.5 lakh\nUdhaar sale Rs 2,80,000")
+        c1, c2 = st.columns(2)
+        read = c1.button("🔍 Read files and fill the form", type="primary", width="stretch", key=f"kb_{cid}")
+        if c2.button("🧹 Clear all files and results", width="stretch", key=f"kc_{cid}"):
+            for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}"):
+                st.session_state.pop(key, None)
+            st.session_state[f"upn_{cid}"] = n + 1
+            st.session_state.pop(f"khata_{cid}", None)
             st.session_state.version = st.session_state.get("version", 0) + 1
+            st.rerun()
+        if read:
+            if not files and not text.strip():
+                st.warning("Browse for a file or type some entries first.")
+            else:
+                with st.spinner("Reading your documents..."):
+                    vals, ev, msgs, names = extract_from_files(files or [])
+                    if text.strip():
+                        v2, e2 = khata_to_inputs(text, "typed entries")
+                        vals.update(v2)
+                        ev.update({k: f"typed entries: {e2.get(k, '')}".strip(": ") for k in v2})
+                        names.append("typed entries")
+                st.session_state[f"ai_{cid}"], st.session_state[f"ev_{cid}"] = vals, ev
+                st.session_state[f"msg_{cid}"], st.session_state[f"src_{cid}"] = msgs, names
+                st.session_state.version = st.session_state.get("version", 0) + 1
+        for m in st.session_state.get(f"msg_{cid}", []):
+            st.warning(m)
     found = st.session_state.get(f"ai_{cid}", {})
     if found:
         start.update(found)
-        st.warning(f"AI filled {len(found)} fields. Check every figure before saving.")
+        st.warning(f"AI filled {len(found)} fields from your files. Review every figure in the tabs below, "
+                   "correct anything wrong, then save.")
+        with st.expander("🔎 What was filled, and where it came from", expanded=True):
+            ev = st.session_state.get(f"ev_{cid}", {})
+            show([["Field", "Value", "Evidence"]] + [[EXTRACT_FIELDS[k], f"{v:,.0f}", ev.get(k, "")] for k, v in found.items()])
+    elif read:
+        st.info("No figures could be read. Try a clearer photo or type the entries.")
 
     values = {}
     prefix = f"{cid}_{choice}_{st.session_state.get('version', 0)}_{'' if editing else max(earlier, default='')}"
@@ -973,10 +1171,11 @@ def page_entry(db, cid, co, can_edit):
         tabs = st.tabs(["1️⃣ Opening", "2️⃣ Sales & expenses", "3️⃣ Closing", "4️⃣ Loans & owner", "5️⃣ Fixed assets"])
         with tabs[0]:
             grid(OPENING)
+            grid([("stated_capital", "Owner's capital at the start (optional: only used to cross-check)")])
         with tabs[1]:
             grid(TRADING)
-            values["tax_rate"] = st.number_input("Tax rate % (confirm with your tax adviser)", 0.0, 60.0,
-                                                 float(start.get("tax_rate", 29)), key=f"{prefix}_tax")
+            values["tax_rate"] = st.number_input("Income tax provision % (leave 0 unless your tax adviser gives a rate)",
+                                                 0.0, 60.0, float(start.get("tax_rate", 0)), key=f"{prefix}_tax")
         with tabs[2]:
             grid(CLOSING)
         with tabs[3]:
@@ -992,7 +1191,8 @@ def page_entry(db, cid, co, can_edit):
         save = st.form_submit_button("💾 Save and generate statements", type="primary", width="stretch")
 
     if save:
-        record = {**values, "months": PERIODS[ptype], "end": end.isoformat()}
+        record = {**values, "months": PERIODS[ptype], "end": end.isoformat(),
+                  "sources": st.session_state.get(f"src_{cid}", [])}
         errors = [f"{k}: cannot be negative" for k, v in values.items() if v < 0 and k not in ("cash", "taxp")]
         if values["cash_sales"] + values["credit_sales"] <= 0:
             errors.append("Enter sales for the period.")
@@ -1015,9 +1215,11 @@ def page_entry(db, cid, co, can_edit):
                 saved.pop(choice, None)
             saved[record["end"]] = record
         db.update(change)
-        st.session_state.pop(f"ai_{cid}", None)
+        for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}"):
+            st.session_state.pop(key, None)
         r = compute(record)
         st.success(f"Saved. Sales {compact(r['sales'])}, net profit {compact(r['profit'])}, cash {compact(r['cash'])}.")
+        show_integrity(record)
         for question in gap_check(record):
             st.warning(f"❓ {question}")
 
@@ -1102,6 +1304,8 @@ def page_statements(co):
     with tabs[3]:
         pick = st.selectbox("Period", labels, index=len(labels) - 1)
         show(fa_schedule(results[labels.index(pick)]))
+    with tabs[0]:
+        show_integrity(load_records(co)[0][-1])
     st.caption(NOTE)
 
 def borrowing_inputs():
@@ -1146,35 +1350,92 @@ def page_quick():
     annual = sales * 12 / PERIODS[ptype]
     show_assessment(assess(annual, gm, dso, dio, dpo, *borrowing_inputs(), existing))
 
-def forecast_inputs(records, results):
+def forecast_inputs(db, cid, co, records, results):
+    """Key assumptions panel. Starting values come from the latest period or from what the user saved."""
     r = results[-1]
     v = {n: val or 0 for _, n, val, *_ in ratios(r)}
     trend = suggested_growth(records)
+    direct_pct = r["direct"] / r["sales"] * 100 if r["sales"] else 0
+    cash_gm = (r["gross"] + r["dep_cost"]) / r["sales"] * 100 if r["sales"] else 0
+    clamp = lambda x, lo, hi: float(min(max(x, lo), hi))
+    history = {"growth": round(trend if trend is not None else 15.0, 1), "inflation": 8.0,
+               "gm": round(clamp(cash_gm, -50, 100), 1), "direct_pct": round(clamp(direct_pct, 0, 100), 1),
+               "dso": float(round(clamp(v["Receivable days"], 0, 1000))), "dio": float(round(clamp(v["Stock days"], 0, 1000))),
+               "dpo": float(round(clamp(v["Payable days"], 0, 1000))), "rate": 15.0,
+               "tax_rate": float(records[-1].get("tax_rate", 0) or 0), "repay": float(round(r["cpltd"])), "capex": 0.0,
+               "drawings": float(round(r["drawings"] / r["months"])),
+               "min_cash": float(round(max(r["sales"] / r["months"] * .1, 0))), "uplift": 25, "peaks": [], "years": 3}
+    saved = co.get("assumptions", {})
+    ver = st.session_state.get(f"asv_{cid}", 0)
+    base = history if st.session_state.get(f"asreset_{cid}") else {**history, **saved}
+    kk = lambda k: f"as_{cid}_{ver}_{k}"
+
+    st.subheader("🎯 Key assumptions")
+    st.caption("Your forecast is only as good as these numbers. Each box starts from your own records (or what you "
+               "saved last time). Change any of them: the projections, scenarios and bank file update at once.")
     if trend is not None:
-        st.info(f"Your saved history shows a sales trend of {trend:.1f}% a year (used as the starting value).")
-    c1, c2, c3, c4 = st.columns(4)
-    size = PERIODS[c1.selectbox("Show forecast", list(PERIODS), index=3)]
-    a = {"years": c2.slider("Years ahead", 1, 5, 3),
-         "growth": c3.number_input("Sales growth % a year", -30.0, 100.0, round(trend if trend is not None else 15.0, 1)),
-         "inflation": c4.number_input("Expense inflation % a year", 0.0, 50.0, 8.0)}
-    with st.expander("⚙️ Assumptions"):
+        st.info(f"Your saved history shows a sales trend of {trend:.1f}% a year.")
+    c1, c2 = st.columns(2)
+    size = PERIODS[c1.selectbox("Show forecast as", list(PERIODS), index=3, key=kk("size"))]
+    a = {"years": c2.slider("Years to forecast", 1, 5, int(base["years"]), key=kk("years"))}
+
+    def number(col, key, label, lo, hi, help_=None, step=None):
+        return col.number_input(label, lo, hi, clamp(base[key], lo, hi), step=step, help=help_, key=kk(key))
+
+    with st.container(border=True):
+        st.markdown("**1. Sales**")
+        c1, c2, c3, c4 = st.columns(4)
+        a["growth"] = number(c1, "growth", "Sales growth % a year", -30.0, 100.0, "Compounded each year.")
+        a["peaks"] = c2.multiselect("Peak season months", list(range(1, 13)), default=base["peaks"],
+                                    format_func=lambda m: dt.date(2000, m, 1).strftime("%B"), key=kk("peaks"))
+        a["uplift"] = c3.slider("Peak month uplift %", 0, 100, int(base["uplift"]), key=kk("uplift"))
+        c4.metric("Latest period sales", compact(r["sales"]))
+    with st.container(border=True):
+        st.markdown("**2. Margins and costs**")
         c1, c2, c3 = st.columns(3)
-        direct_pct = r["direct"] / r["sales"] * 100 if r["sales"] else 0
-        cash_gm = (r["gross"] + r["dep_cost"]) / r["sales"] * 100 if r["sales"] else 0
-        a.update(gm=c1.number_input("Gross margin % (before depreciation)", -50.0, 100.0, round(min(max(cash_gm, -50), 100), 1)),
-                 direct_pct=c2.number_input("Direct expenses % of sales", 0.0, 100.0, round(min(direct_pct, 100), 1)),
-                 dso=c3.number_input("Receivable days", 0.0, 1000.0, float(round(min(max(v["Receivable days"], 0), 1000)))),
-                 dio=c1.number_input("Stock days", 0.0, 1000.0, float(round(min(max(v["Stock days"], 0), 1000)))),
-                 dpo=c2.number_input("Payable days", 0.0, 1000.0, float(round(min(max(v["Payable days"], 0), 1000)))),
-                 rate=c3.number_input("Mark-up %", 0.0, 50.0, 15.0),
-                 tax_rate=c1.number_input("Tax %", 0.0, 60.0, float(records[-1].get("tax_rate", 29))),
-                 repay=c2.number_input("Loan repayment per year", 0.0, value=float(round(r["cpltd"]))),
-                 capex=c3.number_input("New machinery per year", 0.0, value=0.0),
-                 drawings=c1.number_input("Owner drawings per month", 0.0,
-                                          value=float(round(r["drawings"] / r["months"]))),
-                 min_cash=c2.number_input("Minimum cash to keep", 0.0, value=float(round(max(r["sales"] / r["months"] * .1, 0)))),
-                 peaks=c3.multiselect("Peak season months", list(range(1, 13)), format_func=lambda m: dt.date(2000, m, 1).strftime("%B")),
-                 uplift=c1.slider("Peak month uplift %", 0, 100, 25))
+        a["gm"] = number(c1, "gm", "Gross margin % (before depreciation)", -50.0, 100.0)
+        a["direct_pct"] = number(c2, "direct_pct", "Direct expenses % of sales", 0.0, 100.0)
+        a["inflation"] = number(c3, "inflation", "Expense inflation % a year", 0.0, 50.0, "Admin and selling costs.")
+    with st.container(border=True):
+        st.markdown("**3. Working capital (days)**")
+        c1, c2, c3 = st.columns(3)
+        a["dso"] = number(c1, "dso", "Receivable days (customers pay in)", 0.0, 1000.0)
+        a["dio"] = number(c2, "dio", "Stock days (stock held)", 0.0, 1000.0)
+        a["dpo"] = number(c3, "dpo", "Payable days (you pay suppliers in)", 0.0, 1000.0)
+    with st.container(border=True):
+        st.markdown("**4. Financing, tax and investment**")
+        c1, c2, c3 = st.columns(3)
+        a["rate"] = number(c1, "rate", "Bank mark-up % a year", 0.0, 50.0)
+        a["tax_rate"] = number(c2, "tax_rate", "Income tax % (0 = no provision)", 0.0, 60.0,
+                               "Enter a rate only if your tax adviser confirms it.")
+        a["repay"] = number(c3, "repay", "Long-term loan repaid per year", 0.0, 1e12, step=10000.0)
+        a["capex"] = number(c1, "capex", "New machinery bought per year", 0.0, 1e12, step=10000.0)
+        a["drawings"] = number(c2, "drawings", "Owner drawings per month", 0.0, 1e12, step=5000.0)
+        a["min_cash"] = number(c3, "min_cash", "Minimum cash to keep", 0.0, 1e12, step=10000.0,
+                               help_="Running finance tops up to this level when cash falls short.")
+    if a["tax_rate"] == 0:
+        st.caption("Income tax is set to 0%: projected profit is before any tax provision.")
+    notes = st.text_area("Your notes on these assumptions (shown for the bank)", value=saved.get("notes", ""),
+                         key=kk("notes"), placeholder="e.g. Growth assumes the new Faisalabad outlet opens in March.")
+    c1, c2, _ = st.columns([1, 1, 2])
+    if c1.button("💾 Save assumptions", width="stretch", key=f"as_save_{cid}"):
+        db.update(lambda d: d["companies"][cid].__setitem__("assumptions", {**a, "notes": notes}))
+        st.session_state[f"asreset_{cid}"] = False
+        st.success("Saved for this business.")
+    if c2.button("↩️ Reset to my records", width="stretch", key=f"as_reset_{cid}"):
+        st.session_state[f"asreset_{cid}"] = True
+        st.session_state[f"asv_{cid}"] = ver + 1
+        st.rerun()
+    labels = {"growth": "Sales growth % a year", "gm": "Gross margin %", "direct_pct": "Direct expenses % of sales",
+              "inflation": "Expense inflation %", "dso": "Receivable days", "dio": "Stock days", "dpo": "Payable days",
+              "rate": "Mark-up %", "tax_rate": "Income tax %", "repay": "Loan repaid per year",
+              "capex": "New machinery per year", "drawings": "Drawings per month", "min_cash": "Minimum cash"}
+    with st.expander("📋 Assumptions summary"):
+        show([["Assumption", "Value", "Basis"]] +
+             [[lab, f"{a[k]:,.1f}", "Your records" if abs(a[k] - history[k]) < 0.05 else "Set by you"]
+              for k, lab in labels.items()] +
+             [["Peak months", ", ".join(dt.date(2000, m, 1).strftime("%b") for m in a["peaks"]) or "None", "Set by you"]])
+    a["notes"] = notes
     return a, size
 
 def page_score(co):
@@ -1204,7 +1465,7 @@ def scenario_rows(base, a):
     names = ["Final year sales", "Final year profit", "Closing cash", "Peak running finance"]
     return [["PKR", *cases]] + [[n, *[money(case[i]) for case in out]] for i, n in enumerate(names)]
 
-def page_forecast(cid, co):
+def page_forecast(db, cid, co):
     st.header("🔮 Forecast and projected financials")
     records, results, _ = load_records(co)
     predicted = trend_predictions(records)
@@ -1217,7 +1478,7 @@ def page_forecast(cid, co):
                    "events. The projected statements below use the assumptions you set.")
     else:
         st.info("Save at least 3 periods to see each variable predicted from your own history.")
-    a, size = forecast_inputs(records, results)
+    a, size = forecast_inputs(db, cid, co, records, results)
     months, peak = forecast(records[-1], a)
     cols, labels = roll_up(months, size)
     st.session_state.projection = (cid, cols, labels)
@@ -1377,7 +1638,7 @@ def main():
         login_screen(db)
         return
 
-    mine = db.data["companies"] if info.get("role") == "Admin" else {c: v for c, v in db.data["companies"].items() if access_level(v, user)}
+    mine = db.data["companies"] if info.get("role") == "Admin" else {c: v for c, v in db.data["companies"].items() if access_level(v, user, info.get('role'))}
     st.sidebar.markdown(f"### 📊 SME 360\n**{escape(info['name'])}** · {info['role']}")
     cid = None
     if st.session_state.get("new_cid") in mine:
@@ -1407,7 +1668,7 @@ def main():
         st.info("Add a business first (My businesses), or ask an owner to share one with you.")
     else:
         co = mine[cid]
-        can_edit = info["role"] != "Banker" and access_level(co, user) in ("owner", "editor")
+        can_edit = info["role"] != "Banker" and access_level(co, user, info["role"]) in ("owner", "editor")
         if "Data entry" in page:
             page_entry(db, cid, co, can_edit)
         elif "RAG" in page:
@@ -1423,7 +1684,7 @@ def main():
         elif "Borrowing" in page:
             page_borrowing(co)
         elif "Forecast" in page:
-            page_forecast(cid, co)
+            page_forecast(db, cid, co)
         elif "Score" in page:
             page_score(co)
         else:

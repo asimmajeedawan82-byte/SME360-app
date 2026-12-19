@@ -9,4 +9,5 @@ reportlab==5.0.1
 faiss-cpu==1.16.1
 scikit-learn==1.9.1
 pypdf==6.17.0
+pillow==13.0.0
 scipy==1.18.1
