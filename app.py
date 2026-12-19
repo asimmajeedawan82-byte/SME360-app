@@ -209,10 +209,10 @@ def login_screen(db):
                     st.success("Account created. Please sign in.")
 
 def access_level(company, user, role=""):
-    """owner / editor / viewer. An Admin can view (not edit) every business so support and audit are possible."""
-    if company["owner"] == user:
+    """owner / editor / viewer. An Admin has full rights (view, edit, share, delete) on every business."""
+    if company["owner"] == user or role == "Admin":
         return "owner"
-    return company["access"].get(user) or ("viewer" if role == "Admin" else None)
+    return company["access"].get(user)
 
 # ───────────────────────── 4. ACCOUNTING ENGINE ─────────────────────────
 def compute(d):
