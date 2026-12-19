@@ -1377,7 +1377,7 @@ def main():
         login_screen(db)
         return
 
-    mine = {c: v for c, v in db.data["companies"].items() if access_level(v, user)}
+    mine = db.data["companies"] if info.get("role") == "Admin" else {c: v for c, v in db.data["companies"].items() if access_level(v, user)}
     st.sidebar.markdown(f"### 📊 SME 360\n**{escape(info['name'])}** · {info['role']}")
     cid = None
     if st.session_state.get("new_cid") in mine:
