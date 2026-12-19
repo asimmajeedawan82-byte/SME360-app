@@ -73,7 +73,12 @@ FUNDING = [("tax_paid", "Income tax paid"), ("drawings", "Owner drawings / divid
 ASSET_FIELDS = [(f"{p}_{k}", f"{label}: {t}") for k, (label, *_) in ASSETS.items()
                 for p, t in (("cost", "opening cost"), ("accdep", "opening depreciation"), ("add", "additions"))]
 EXTRACT_FIELDS = dict(OPENING + TRADING + CLOSING + FUNDING + ASSET_FIELDS +
-                      [("stated_capital", "Owner's capital / equity at the start, if the document states it")])
+                      [("stated_capital", "Owner's capital / equity at the start, if the document states it"),
+                       ("sales_total", "Total sales / revenue when no cash and credit split is given"),
+                       ("cogs", "Cost of sales / cost of goods sold as reported"),
+                       ("opex_total", "Total operating expenses when no breakdown is given"),
+                       ("fixed_cost", "Fixed assets at cost, if only a total is given"),
+                       ("fixed_accdep", "Accumulated depreciation on those fixed assets")])
 UPLOAD_TYPES = ["pdf", "jpg", "jpeg", "png", "webp", "bmp", "gif", "xlsx", "xlsm", "csv", "tsv", "txt", "md", "json", "docx"]
 
 # ───────────────────────── 2. SECURE STORAGE ─────────────────────────
@@ -332,6 +337,11 @@ CF = [("Operating activities", None), ("Profit before tax", "pbt"), ("Depreciati
 
 AMOUNT_NOTE = "Amount in Rs"
 
+def amt_head():
+    """Table corner cell: business name and currency note."""
+    biz = st.session_state.get("_biz")
+    return f"{biz} · {AMOUNT_NOTE}" if biz else AMOUNT_NOTE
+
 def rs(x):
     """Rs with thousand separators, e.g. Rs 1,250,000 or -Rs 40,000."""
     return f"{'-' if x < -0.5 else ''}Rs {abs(x):,.0f}"
@@ -357,7 +367,7 @@ def money(x):
     return f"({abs(x):,.0f})" if x < 0 else f"{x:,.0f}"
 
 def statement(spec, results, labels):
-    rows = [[AMOUNT_NOTE, *labels]]
+    rows = [[amt_head(), *labels]]
     for label, key in spec:
         if key is None:
             rows.append([label] + [""] * len(results))
@@ -370,7 +380,7 @@ def fa_schedule(r):
     cols = [("cost_open", "Cost: opening"), ("add", "Additions"), ("disp", "Disposals"), ("cost", "Cost: closing"),
             ("dep_open", "Dep: opening"), ("dep", "Charge"), ("dep_disp", "On disposals"),
             ("accdep", "Dep: closing"), ("nbv", "Net book value")]
-    rows = [[AMOUNT_NOTE, *[v["label"] for v in r["fa"].values()], "Total"]]
+    rows = [[amt_head(), *[v["label"] for v in r["fa"].values()], "Total"]]
     for key, label in cols:
         vals = [v[key] for v in r["fa"].values()]
         rows.append([("*" if key in ("cost", "accdep", "nbv") else "") + label, *map(money, vals), money(sum(vals))])
@@ -460,7 +470,7 @@ def term_loan_capacity(r, rate, years, dscr=1.25):
     return headroom * (years if i == 0 else (1 - (1 + i) ** -years) / i)
 
 def assessment_rows(x):
-    rows = [["Working capital assessment", AMOUNT_NOTE],
+    rows = [["Working capital assessment", amt_head()],
             ["SBP enterprise category (by annual sales)", x["category"]],
             ["Annualised sales", money(x["annual_sales"])], ["Projected annual sales", money(x["projected"])],
             ["Working capital gap", money(x["gap"])]]
@@ -628,27 +638,7 @@ def khata_to_inputs(text, label=""):
             continue
         if k in EXTRACT_FIELDS and (v >= 0 or k == "cash"):
             out[k] = v
-    return out, {k: str(evidence.get(k, ""))[:120] for k in out}
-
-def vision_text(image_bytes):
-    """Read an image of a khata page, receipt, statement or balance sheet with a Groq vision model."""
-    key = secret("GROQ_API_KEY")
-    if not key:
-        raise RuntimeError("GROQ_API_KEY is missing")
-    img = Image.open(io.BytesIO(image_bytes))
-    img = img.convert("RGB")
-    img.thumbnail((1600, 1600))
-    buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=80)
-    url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-    reply = Groq(api_key=key).chat.completions.create(
-        model=secret("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"), temperature=0,
-        max_completion_tokens=2500,
-        messages=[{"role": "user", "content": [
-            {"type": "text", "text": "Transcribe ALL text and numbers in this business record exactly as written, "
-                                     "line by line (tables as rows separated by ' | '). Do not summarise or guess."},
-            {"type": "image_url", "image_url": {"url": url}}]}])
-    return reply.choices[0].message.content or ""
+    return postprocess_values(out, {k: str(evidence.get(k, ""))[:120] for k in out})
 
 MAX_FILE = 8_000_000
 
@@ -710,6 +700,424 @@ def extract_from_files(files):
             evidence[k] = f"{f.name}: {ev.get(k, '')}".strip(": ")
         names.append(f.name)
     return merged, evidence, msgs, names
+
+# ───────────────────────── 8B. CASH BOOK (ROZNAMCHA) AND MULTI-YEAR READERS ─────────────────────────
+import csv
+try:
+    import pymupdf  # renders scanned PDF pages as pictures
+except ImportError:  # falls back to the pictures stored inside the PDF
+    pymupdf = None
+
+KINDS = {"Daily cash book (Roznamcha)": "daily", "Weekly records": "weekly", "Monthly records": "monthly",
+         "Quarterly records": "quarterly", "Yearly summary or combined Excel (one or more years)": "yearly"}
+BOOK_KINDS = {"daily", "weekly", "monthly", "quarterly"}
+BOOK_CATS = ["Opening_Balance", "Closing_Balance", "Daily_Total", "Cash_Sales", "Khata_Collection", "Inventory_Purchase",
+             "Operating_Expense", "Owner_Drawings", "Committee_ROSCA", "Bank_Transfer", "Charity", "Uncategorised"]
+BALANCE_CATS = {"Opening_Balance", "Closing_Balance", "Daily_Total"}
+BOOK_RULES = [
+    ("Daily_Total", r"mizaan|میزان|\bdaily total\b|\bgrand total\b"),
+    ("Opening_Balance", r"sabiqa|سابقہ|opening|b/f|brought forward"),
+    ("Closing_Balance", r"baqaya\s*badast|بقایا بدست|closing|c/f|carried forward"),
+    ("Committee_ROSCA", r"committee|کمیٹی|\bbc\b"),
+    ("Charity", r"sadqa|صدقہ|zakat|زکوٰۃ|charity|khairat|donation"),
+    ("Owner_Drawings", r"ghar|گھر|personal|drawing|zaati|ذاتی|bachon|school fee"),
+    ("Bank_Transfer", r"bank|بینک|deposit|withdraw|cheque|chq|easypaisa|jazzcash|transfer"),
+    ("Khata_Collection", r"khata|کھاتہ|wasooli|وصولی|recovery|udhaar\s*(wapsi|received)"),
+    ("Inventory_Purchase", r"maal|مال|khareed|خرید|purchase|stock|supplier|wholesale|karyana"),
+    ("Cash_Sales", r"naqad|نقد|bikri|بکری|sale|sales|rozana"),
+    ("Operating_Expense", r"kiraya|کرایہ|rent|bijli|بجلی|bill|tankhwah|تنخواہ|salary|wages|mazdoor|transport|bhara|"
+                          r"packing|chai|repair|maintenance|gas|internet|petrol|expense|kharcha|خرچہ"),
+]
+FINANCE_WORDS = r"mark-?up|finance charge|bank charge|interest|profit paid|loan profit|سود"
+_URDU_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+VISION_MODELS = ["meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+
+def to_number(value):
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    t = re.sub(r"(?i)rs\.?|pkr|/-|[,\s٬]", "", str(value).translate(_URDU_DIGITS))
+    neg = t.startswith("(") and t.endswith(")")
+    t = t.strip("()")
+    try:
+        return -float(t) if neg else float(t)
+    except ValueError:
+        return 0.0
+
+def parse_iso(text, year_hint=None):
+    if isinstance(text, (dt.date, dt.datetime)):
+        return (text.date() if isinstance(text, dt.datetime) else text).isoformat()
+    t = str(text or "").translate(_URDU_DIGITS).strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%y", "%d/%m/%y", "%Y/%m/%d", "%d %b %Y", "%d %B %Y"):
+        try:
+            return dt.datetime.strptime(t[:20], fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+def book_category(text):
+    low = (text or "").lower()
+    for cat, pattern in BOOK_RULES:
+        if re.search(pattern, low):
+            return cat
+    return "Uncategorised"
+
+def prep_image(data, max_side=1800):
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=82)
+    return buf.getvalue()
+
+def groq_vision(image_bytes, prompt, max_tokens=3500, system=None):
+    """Call a Groq vision model, trying the configured model first, then the known alternatives."""
+    key = secret("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is missing in Secrets")
+    url = "data:image/jpeg;base64," + base64.b64encode(prep_image(image_bytes)).decode()
+    models = ([secret("GROQ_VISION_MODEL")] if secret("GROQ_VISION_MODEL") else []) + VISION_MODELS
+    messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": [
+        {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]
+    last = None
+    for model in dict.fromkeys(models):
+        try:
+            reply = Groq(api_key=key).chat.completions.create(model=model, temperature=0, messages=messages,
+                                                              max_completion_tokens=max_tokens)
+            return reply.choices[0].message.content or ""
+        except Exception as e:
+            last = e
+            text = str(e).lower()
+            if "rate" in text or "429" in text:
+                time.sleep(20)
+                continue
+            if not any(w in text for w in ("not found", "decommission", "does not exist", "deprecated", "model")):
+                raise
+    raise last
+
+def vision_text(image_bytes):
+    """Read an image of a khata page, receipt, statement or balance sheet."""
+    return groq_vision(image_bytes, "Transcribe ALL text and numbers in this business record exactly as written, "
+                                    "line by line (tables as rows separated by ' | '). Do not summarise or guess.")
+
+def pdf_page_count(data):
+    if pymupdf:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            return len(doc)
+    return len(PdfReader(io.BytesIO(data)).pages)
+
+def render_pdf_page(data, index, zoom=2.0):
+    """One PDF page as JPEG bytes. Uses PyMuPDF; otherwise the first picture stored on the page."""
+    if pymupdf:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            return doc[index].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("jpeg")
+    page = PdfReader(io.BytesIO(data)).pages[index]
+    images = list(page.images)
+    if not images:
+        raise ValueError("page has no picture; add pymupdf to requirements.txt")
+    return images[0].data
+
+BOOK_SYSTEM = (
+    "You digitise scanned Pakistani cash books (Roznamcha / Khata). Each page has a table: Tafseel (particulars in "
+    "Urdu, Roman Urdu or English), Jama (cash inflow) and Naam (cash outflow). Urdu runs right to left: read each row "
+    "as one line and keep every amount in the column it is printed in. A day starts with 'Sabiqa baqaya' (opening "
+    "balance b/f), may continue across pages ('jari'), and ends with 'Baqaya badast' (closing balance c/f) and the "
+    "day total 'Mizaan'. Reply ONLY with JSON: {\"rows\":[{\"date\":\"YYYY-MM-DD\",\"particulars\":\"text as written\","
+    "\"english\":\"short English\",\"category\":one of " + ", ".join(BOOK_CATS) + ",\"jama\":number,\"naam\":number}]}. "
+    "If a row has no date repeat the date of the day it belongs to. Amounts are plain numbers, 0 when empty. "
+    "Ghar ka kharcha = Owner_Drawings; Committee ki qist = Committee_ROSCA; Sadqa = Charity; money collected from old "
+    "udhaar customers = Khata_Collection (not a sale). Never invent rows or amounts; if illegible use 0 and write "
+    "[illegible] in particulars.")
+
+def read_book_image(image_bytes, last_date, kind, year, tries=3):
+    """One page picture -> list of row dicts. Retries bad JSON."""
+    unit = {"daily": "day", "weekly": "week", "monthly": "month", "quarterly": "quarter"}[kind]
+    prompt = (f"Each date on this book is a {unit}. The year is {year} unless the page shows another. Last date seen "
+              f"on the previous page: {last_date or 'unknown'}. Extract every row on this page.")
+    last_error = None
+    for _ in range(tries):
+        try:
+            raw = groq_vision(image_bytes, prompt, 5000, BOOK_SYSTEM)
+            data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+            rows, current = [], last_date
+            for r in data.get("rows", []):
+                day = parse_iso(r.get("date")) or current  # a row without a date belongs to the day above it
+                current = day
+                text = f"{r.get('particulars', '')} {r.get('english', '')}"
+                cat = r.get("category") if r.get("category") in BOOK_CATS else "Uncategorised"
+                rule = book_category(text)
+                if cat == "Uncategorised" or (rule in BALANCE_CATS and cat not in BALANCE_CATS):
+                    cat = rule
+                rows.append({"date": day, "particulars": str(r.get("particulars", ""))[:120],
+                             "english": str(r.get("english", ""))[:120], "category": cat,
+                             "jama": to_number(r.get("jama")), "naam": to_number(r.get("naam"))})
+            return rows
+        except (ValueError, TypeError, AttributeError) as e:
+            last_error = e
+    raise ValueError(f"page could not be read as a table ({type(last_error).__name__})")
+
+def sheet_book_rows(data, ext, year):
+    """Cash book kept in Excel/CSV: find the date, particulars, jama and naam columns by their headings."""
+    if ext in ("xlsx", "xlsm"):
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+        tables = [list(ws.iter_rows(max_row=30000, values_only=True)) for ws in wb.worksheets[:12]]
+    else:
+        text = data.decode("utf-8", errors="ignore")
+        tables = [list(csv.reader(io.StringIO(text), delimiter="\t" if ext == "tsv" else ","))]
+    want = {"date": r"date|tareekh|تاریخ|dated", "part": r"particular|tafseel|detail|description|narration|تفصیل|statement",
+            "jama": r"jama|credit|receipt|inflow|\bcr\b|جمع|received", "naam": r"naam|debit|payment|outflow|\bdr\b|نام|paid"}
+    rows = []
+    for table in tables:
+        for hi, head in enumerate(table[:15]):
+            cols = {}
+            for ci, cell in enumerate(head):
+                for key, pat in want.items():
+                    if key not in cols and re.search(pat, str(cell or "").lower()):
+                        cols[key] = ci
+            if "date" in cols and ("jama" in cols or "naam" in cols):
+                last = None
+                for line in table[hi + 1:]:
+                    g = lambda k: line[cols[k]] if k in cols and cols[k] < len(line) else None
+                    day = parse_iso(g("date")) or last
+                    last = day
+                    text = str(g("part") or "")
+                    if not text and not to_number(g("jama")) and not to_number(g("naam")):
+                        continue
+                    rows.append({"date": day, "particulars": text[:120], "english": "", "category": book_category(text),
+                                 "jama": to_number(g("jama")), "naam": to_number(g("naam"))})
+                break
+    return rows
+
+def aggregate_book(rows, d_from, d_to):
+    """Day-by-day Mizaan audit, then totals for the chosen period mapped to SME 360 fields."""
+    f, t = d_from.isoformat(), d_to.isoformat()
+    inside = [r for r in rows if r["date"] and f <= r["date"] <= t]
+    skipped = len([r for r in rows if not r["date"]]), len([r for r in rows if r["date"] and not f <= r["date"] <= t])
+    days = {}
+    for r in inside:
+        days.setdefault(r["date"], []).append(r)
+    prev_close, prev_day, flagged = None, None, []
+    first_open = last_close = None
+    for day in sorted(days):
+        g = days[day]
+        bal = lambda c: sum(x["jama"] + x["naam"] for x in g if x["category"] == c)
+        have_o = any(x["category"] == "Opening_Balance" for x in g)
+        have_c = any(x["category"] == "Closing_Balance" for x in g)
+        opening, closing = bal("Opening_Balance"), bal("Closing_Balance")
+        tx = [x for x in g if x["category"] not in BALANCE_CATS]
+        calc = opening + sum(x["jama"] for x in tx) - sum(x["naam"] for x in tx)
+        problems = []
+        if have_o and have_c and abs(calc - closing) > 1:
+            problems.append(f"closing differs by {calc - closing:,.0f}")
+        if prev_close is not None and have_o and abs(prev_close - opening) > 1:
+            problems.append(f"opening differs from {prev_day} closing")
+        if problems:
+            flagged.append(f"{day}: " + "; ".join(problems))
+        if have_o and first_open is None:
+            first_open = opening
+        if have_c:
+            last_close, prev_close, prev_day = closing, closing, day
+    s = lambda cat, col: sum(x[col] for x in inside if x["category"] == cat)
+    net = lambda cat: s(cat, "jama") - s(cat, "naam")
+    opex_rows = [x for x in inside if x["category"] == "Operating_Expense"]
+    finance = sum(x["naam"] - x["jama"] for x in opex_rows if re.search(FINANCE_WORDS, f"{x['particulars']} {x['english']}".lower()))
+    opex = sum(x["naam"] - x["jama"] for x in opex_rows) - finance
+    vals = {"cash_sales": max(net("Cash_Sales"), 0), "credit_sales": max(s("Khata_Collection", "jama"), 0),
+            "purchases": max(-net("Inventory_Purchase"), 0), "admin": max(opex, 0), "finance": max(finance, 0),
+            "drawings": max(-(net("Owner_Drawings") + net("Charity")), 0)}
+    ev = {"cash_sales": f"cash book: {len([x for x in inside if x['category'] == 'Cash_Sales'])} sale entries",
+          "credit_sales": "khata money collected (cash basis: counted as sales received)",
+          "purchases": f"cash book: {len([x for x in inside if x['category'] == 'Inventory_Purchase'])} purchase entries",
+          "admin": "all operating expenses in the book (split into direct, admin and selling if you wish)",
+          "finance": "bank mark-up and charges found in expenses",
+          "drawings": "ghar ka kharcha and charity (sadqa)"}
+    committee = -net("Committee_ROSCA")
+    if committee > 0:
+        vals["c_oca"], ev["c_oca"] = committee, "committee instalments paid (a receivable from the committee, not an expense)"
+    if first_open is not None:
+        vals["cash"], ev["cash"] = max(first_open, 0), "opening balance on the first day of the period"
+    vals = {k: v for k, v in vals.items() if v}
+    ev = {k: ev[k] for k in vals}
+    audit = {"days": len(days), "rows": len(inside), "flagged": flagged, "skipped_no_date": skipped[0],
+             "outside": skipped[1], "first_open": first_open, "last_close": last_close,
+             "bank_net": net("Bank_Transfer"), "uncategorised": len([x for x in inside if x["category"] == "Uncategorised"])}
+    return vals, ev, audit
+
+HELPER_KEYS = ("sales_total", "cogs", "opex_total", "fixed_cost", "fixed_accdep")
+
+def postprocess_values(vals, ev):
+    """Turn totals found in annual statements into the fields the app needs."""
+    v, e = dict(vals), dict(ev)
+    if v.get("sales_total") and not (v.get("cash_sales") or v.get("credit_sales")):
+        v["cash_sales"], e["cash_sales"] = v["sales_total"], "total sales in the file (no cash / credit split)"
+    if v.get("cogs") and not v.get("purchases"):
+        v["purchases"] = max(v["cogs"] + v.get("c_inv", 0) - v.get("inv", 0), 0)
+        e["purchases"] = "worked out: cost of sales + closing stock - opening stock"
+    if v.get("opex_total") and not (v.get("admin") or v.get("selling")):
+        v["admin"], e["admin"] = v["opex_total"], "total operating expenses in the file"
+    if v.get("fixed_cost") and not any(v.get(f"cost_{k}") for k in ASSETS):
+        v["cost_plant"], v["accdep_plant"] = v["fixed_cost"], v.get("fixed_accdep", 0)
+        e["cost_plant"] = e["accdep_plant"] = "fixed assets in the file, shown under plant and machinery: please split"
+    for k in HELPER_KEYS:
+        v.pop(k, None)
+    return v, {k: e[k] for k in e if k in v}
+
+def extract_periods(text, label=""):
+    """Excel or PDF holding one or several years: returns [{'label','end','months','values','evidence'}]."""
+    reply = ai("You read financial statements and ledgers of Pakistani SMEs (profit and loss, balance sheet, trial "
+               "balance, yearly summaries). The file may hold ONE or SEVERAL financial years (often one column per "
+               "year). Reply ONLY with JSON: {\"periods\":[{\"label\":\"FY2025\",\"end\":\"YYYY-MM-DD\",\"months\":12,"
+               "\"values\":{key:number},\"evidence\":{key:\"row label\"}}]} with one entry per year or period, oldest "
+               f"first. Use ONLY these keys: {json.dumps(EXTRACT_FIELDS)}. Keys 'cash','ar','inv','oca','ap','ocl',"
+               "'taxp','stb','ltl' are OPENING balances (the previous year's closing); 'c_' keys are CLOSING balances "
+               "of that year. Where only year-end balance sheet figures are given, put them in the c_ keys and also, "
+               "for later years, use the previous year's closing as that year's opening. Totals in plain PKR (convert "
+               "lakh and crore). Omit keys not present. Never invent figures.",
+               f"{('Source: ' + label + chr(10)) if label else ''}{text[:14000]}")
+    data = parse_json_object(reply or "") or {}
+    out = []
+    for p in data.get("periods", []) if isinstance(data.get("periods"), list) else []:
+        end = parse_iso(p.get("end"))
+        vals = {k: to_number(v) for k, v in (p.get("values") or {}).items() if k in EXTRACT_FIELDS}
+        vals = {k: v for k, v in vals.items() if v >= 0 or k == "cash"}
+        if not end or not vals:
+            continue
+        ev = {k: str((p.get("evidence") or {}).get(k, ""))[:100] for k in vals}
+        try:
+            months = min(max(int(p.get("months", 12)), 1), 12)
+        except (TypeError, ValueError):
+            months = 12
+        out.append({"label": str(p.get("label", end))[:30], "end": end, "months": months, "values": vals, "evidence": ev})
+    out.sort(key=lambda x: x["end"])
+    for i, p in enumerate(out):  # a year opens with the previous year's closing balances
+        if i:
+            prev = out[i - 1]["values"]
+            for o, c in (("inv", "c_inv"), ("ar", "c_ar"), ("oca", "c_oca"), ("ap", "c_ap"), ("ocl", "c_ocl"), ("stb", "c_stb")):
+                if o not in p["values"] and c in prev:
+                    p["values"][o] = prev[c]
+        p["values"], p["evidence"] = postprocess_values(p["values"], p["evidence"])
+    return out
+
+def months_between(d_from, d_to):
+    return min(max(round(((d_to - d_from).days + 1) / 30.4375), 1), 36)
+
+def shift_months(day, months):
+    y, m = divmod(day.month - 1 + months, 12)
+    y += day.year
+    last = [31, 29 if y % 4 == 0 and (y % 100 or y % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m]
+    return dt.date(y, m + 1, min(day.day, last))
+
+def new_period_defaults(periods):
+    base = {"tax_rate": 0, **{f"rate_{k}": v[1] * 100 for k, v in ASSETS.items()}}
+    return base
+
+OPEN_KEYS = ["cash", "ar", "inv", "oca", "ap", "ocl", "taxp", "stb", "ltl"] + \
+            [f"{p}_{k}" for k in ASSETS for p in ("cost", "accdep")]
+CLOSE_FROM_OPEN = {"c_inv": "inv", "c_ar": "ar", "c_oca": "oca", "c_ap": "ap", "c_ocl": "ocl", "c_stb": "stb"}
+
+def save_all_periods(db, cid, periods, co):
+    """Create every period found in a multi-year file. Existing periods are never overwritten."""
+    report = []
+    saved = dict(co["periods"])
+    for p in periods:
+        end = p["end"]
+        if end in saved:
+            report.append(f"{p['label']} ({end}): already exists, skipped")
+            continue
+        rec = {**new_period_defaults(saved), **p["values"], "months": p["months"], "end": end, "sources": ["multi-year file"]}
+        earlier = [k for k in saved if k < end]
+        if earlier:
+            carry = next_opening(saved[max(earlier)])
+            for k in OPEN_KEYS:
+                if k not in p["values"]:
+                    rec[k] = carry.get(k, 0)
+        for c, o in CLOSE_FROM_OPEN.items():
+            rec.setdefault(c, rec.get(o, 0))
+        for k in [f for f in EXTRACT_FIELDS] + ["disp_proceeds"]:
+            rec.setdefault(k, 0)
+        if rec.get("cash_sales", 0) + rec.get("credit_sales", 0) <= 0:
+            report.append(f"{p['label']} ({end}): no sales found, skipped")
+            continue
+        saved[end] = rec
+        db.update(lambda d, rec=rec, end=end: d["companies"][cid]["periods"].__setitem__(end, rec))
+        report.append(f"{p['label']} ({end}): saved ({', '.join(integrity_flags(rec)) or 'checks passed'})")
+    return report
+
+def integrity_flags(rec):
+    return [label for label, status, _ in integrity(rec) if status == "fail"]
+
+def run_book(cid, files, kind, d_from, d_to, batch, resume):
+    """Read cash-book files (PDF pages, photos, Excel). Pages are read in batches and kept in the session."""
+    state = st.session_state.get(f"rz_{cid}") if resume else None
+    if not state:
+        state = {"rows": [], "done": {}, "files": []}
+    year, msgs, names, pages_left = d_from.year, [], [], batch
+    other = []
+    for f in files:
+        ext = f.name.lower().rsplit(".", 1)[-1]
+        data = f.getvalue()
+        if len(data) > 25_000_000:
+            msgs.append(f"{f.name}: over 25 MB, skipped")
+            continue
+        try:
+            if ext == "pdf":
+                total = pdf_page_count(data)
+                done = state["done"].get(f.name, 0)
+                bar = st.progress(0.0, text=f"{f.name}: reading pages {done + 1}-{min(done + pages_left, total)} of {total}")
+                last_date = state["rows"][-1]["date"] if state["rows"] else None
+                n = 0
+                while done < total and pages_left > 0:
+                    try:
+                        rows = read_book_image(render_pdf_page(data, done), last_date, kind, year)
+                    except Exception as e:
+                        msgs.append(f"{f.name} page {done + 1}: {str(e)[:150]}")
+                        rows = []
+                    for r in rows:
+                        r["page"] = done + 1
+                    state["rows"] += rows
+                    last_date = rows[-1]["date"] if rows and rows[-1]["date"] else last_date
+                    done, pages_left, n = done + 1, pages_left - 1, n + 1
+                    state["done"][f.name] = done
+                    bar.progress(min(done / total, 1.0), text=f"{f.name}: page {done} of {total}")
+                state["files"] = [x for x in state["files"] if x[0] != f.name] + [(f.name, total)]
+                names.append(f.name)
+            elif ext in ("jpg", "jpeg", "png", "webp", "bmp", "gif"):
+                if state["done"].get(f.name):
+                    names.append(f.name)
+                    continue
+                rows = read_book_image(data, None, kind, year)
+                state["rows"] += rows
+                state["done"][f.name] = 1
+                state["files"].append((f.name, 1))
+                names.append(f.name)
+            elif ext in ("xlsx", "xlsm", "csv", "tsv"):
+                if state["done"].get(f.name):
+                    names.append(f.name)
+                    continue
+                rows = sheet_book_rows(data, ext, year)
+                if rows:
+                    state["rows"] += rows
+                    state["done"][f.name] = 1
+                    state["files"].append((f.name, 1))
+                    names.append(f.name)
+                else:
+                    other.append(f)
+            else:
+                other.append(f)
+        except Exception as e:
+            msgs.append(f"{f.name}: could not be read ({type(e).__name__}: {str(e)[:150]})")
+    st.session_state[f"rz_{cid}"] = state
+    vals, ev, audit = aggregate_book(state["rows"], d_from, d_to) if state["rows"] else ({}, {}, None)
+    if other:
+        v2, e2, m2, n2 = extract_from_files(other)
+        for k, v in v2.items():
+            vals.setdefault(k, v)
+            ev.setdefault(k, e2.get(k, ""))
+        msgs += m2
+        names += n2
+    pending = [(n, t, state["done"].get(n, 0)) for n, t in state["files"] if state["done"].get(n, 0) < t]
+    return vals, ev, msgs, names, audit, pending
 
 def figures_text(r, x):
     """Compact, anonymous summary sent to the AI (no names or tax numbers)."""
@@ -990,7 +1398,9 @@ def apply_theme(dark):
 def hero(text, sub=""):
     """Colourful page banner with the SME 360 logo."""
     icon, _, title = text.partition(" ")
-    st.markdown(f'<div class="banner"><div><span class="bicon">{escape(icon)}</span></div><div><h2>{escape(title)}</h2>'
+    biz = st.session_state.get("_biz")
+    tag = f'<span class="chip" style="background:rgba(255,255,255,.22)">🏢 {escape(biz)}</span>' if biz else ""
+    st.markdown(f'<div class="banner"><div><span class="bicon">{escape(icon)}</span></div><div>{tag}<h2>{escape(title)}</h2>'
                 f'<p>{escape(sub)}</p></div><img src="data:image/png;base64,{LOGO_B64}" alt="SME 360"></div>',
                 unsafe_allow_html=True)
 
@@ -1218,11 +1628,27 @@ def page_entry(db, cid, co, can_edit):
     st.caption("After changing an earlier period, check the opening balances of later ones.")
     editing = choice != options[0]
 
-    c1, c2 = st.columns(2)
-    ptype = c1.selectbox("Period type", list(PERIODS), key=f"type_{cid}_{choice}",
-                         index=list(PERIODS.values()).index(periods[choice]["months"]) if editing else 3)
-    end = c2.date_input("Period ending", dt.date.fromisoformat(choice) if editing else dt.date.today(),
-                        key=f"end_{cid}_{choice}")
+    if editing:
+        e0 = dt.date.fromisoformat(choice)
+        s0 = dt.date.fromisoformat(periods[choice]["start"]) if periods[choice].get("start") else \
+            shift_months(e0, -periods[choice]["months"]) + dt.timedelta(days=1)
+    elif periods:
+        s0 = dt.date.fromisoformat(max(periods)) + dt.timedelta(days=1)
+        e0 = shift_months(s0, 12) - dt.timedelta(days=1)
+    else:
+        s0, e0 = dt.date(dt.date.today().year, 1, 1), dt.date(dt.date.today().year, 12, 31)
+    c1, c2, c3 = st.columns([1.4, 1, 1])
+    kind_label = c1.selectbox("The records I will upload are", list(KINDS), key=f"kind_{cid}",
+                              help="Tell SME 360 how detailed your file is, so it reads and totals it the right way.")
+    kind = KINDS[kind_label]
+    d_from = c2.date_input("Period from", s0, key=f"from_{cid}_{choice}", format="DD/MM/YYYY")
+    d_to = c3.date_input("Period to", e0, key=f"to_{cid}_{choice}", format="DD/MM/YYYY")
+    if d_to < d_from:
+        st.error("'Period to' must be after 'Period from'.")
+        return
+    end, months = d_to, months_between(d_from, d_to)
+    st.caption(f"Period: {d_from:%d %b %Y} to {d_to:%d %b %Y} = about {months} month(s). Entries outside these dates "
+               "are ignored when reading a cash book.")
 
     earlier = [k for k in periods if k < end.isoformat()]
     if editing:
@@ -1236,39 +1662,113 @@ def page_entry(db, cid, co, can_edit):
                 "Opening capital is worked out for you.")
 
     n = st.session_state.get(f"upn_{cid}", 0)
-    with st.expander("📎 Upload documents or paste a khata: SME 360 fills the form for you", expanded=not editing):
-        st.caption("Browse for PDF, photos (JPG, PNG), Excel, CSV, Word or text files: khata pages, bank statements, "
-                   "old balance sheets, stock lists. Files are sent to Groq to read the figures. Leave out CNIC and "
-                   "phone numbers. Nothing is saved until you press Save below.")
+    rz = st.session_state.get(f"rz_{cid}")
+    pending = bool(rz) and any(rz["done"].get(nm, 0) < tt for nm, tt in rz["files"])
+    with st.expander("📎 Upload files: SME 360 reads them and fills the form for you", expanded=not editing):
+        st.caption("Browse for PDF (scanned or typed), photos, Excel, CSV, Word or text: roznamcha / cash book pages, khata, "
+                   "bank statements, old balance sheets, or one Excel holding several years. Files are sent to Groq to "
+                   "read the figures. Leave out CNIC and phone numbers. Nothing is saved until you press Save.")
         files = st.file_uploader("Browse files or drag them here (click ✕ on a file to remove it)",
                                  type=UPLOAD_TYPES, accept_multiple_files=True, key=f"entry_up_{cid}_{n}")
-        text = st.text_area("Or type or paste khata entries", key=f"khata_{cid}",
+        text = st.text_area("Or type or paste entries", key=f"khata_{cid}",
                             placeholder="Shuru ka maal 1 lakh\nShuru ka cash 50,000\nNaqad bikri 4.5 lakh\nUdhaar sale Rs 2,80,000")
-        c1, c2 = st.columns(2)
+        batch = 20
+        if kind in BOOK_KINDS:
+            batch = int(st.number_input("Pages to read per click (a long cash book is read in batches)", 5, 60, 20,
+                                        key=f"batch_{cid}", help="Free Groq limits make very long books slow. Press Continue to read more."))
+        c1, c2, c3 = st.columns(3)
         read = c1.button("🔍 Read files and fill the form", type="primary", width="stretch", key=f"kb_{cid}")
-        if c2.button("🧹 Clear all files and results", width="stretch", key=f"kc_{cid}"):
-            for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}"):
+        cont = c2.button("▶️ Continue reading next pages", width="stretch", key=f"kn_{cid}", disabled=not pending)
+        if c3.button("🧹 Clear all files and results", width="stretch", key=f"kc_{cid}"):
+            for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}", f"rz_{cid}", f"aud_{cid}", f"per_{cid}", f"pick_{cid}"):
                 st.session_state.pop(key, None)
             st.session_state[f"upn_{cid}"] = n + 1
             st.session_state.pop(f"khata_{cid}", None)
             st.session_state.version = st.session_state.get("version", 0) + 1
             st.rerun()
-        if read:
+        if read or cont:
             if not files and not text.strip():
                 st.warning("Browse for a file or type some entries first.")
             else:
-                with st.spinner("Reading your documents..."):
-                    vals, ev, msgs, names = extract_from_files(files or [])
+                try:
+                    vals, ev, msgs, names, audit, periods_found = {}, {}, [], [], None, []
+                    if kind in BOOK_KINDS:
+                        vals, ev, msgs, names, audit, _ = run_book(cid, files or [], kind, d_from, d_to, batch, cont)
+                    else:
+                        with st.spinner("Reading your files..."):
+                            for f in files or []:
+                                body, note = file_to_text(f.name, f.getvalue())
+                                found_here = extract_periods(body, f.name) if body.strip() else []
+                                if found_here:
+                                    periods_found += found_here
+                                    names.append(f.name)
+                                else:
+                                    msgs.append(f"{f.name}: {note or 'no yearly figures found'}")
                     if text.strip():
-                        v2, e2 = khata_to_inputs(text, "typed entries")
-                        vals.update(v2)
-                        ev.update({k: f"typed entries: {e2.get(k, '')}".strip(": ") for k in v2})
-                        names.append("typed entries")
-                st.session_state[f"ai_{cid}"], st.session_state[f"ev_{cid}"] = vals, ev
-                st.session_state[f"msg_{cid}"], st.session_state[f"src_{cid}"] = msgs, names
-                st.session_state.version = st.session_state.get("version", 0) + 1
+                        with st.spinner("Reading typed entries..."):
+                            v2, e2 = khata_to_inputs(text, "typed entries")
+                            vals.update(v2)
+                            ev.update({k: f"typed entries: {e2.get(k, '')}".strip(": ") for k in v2})
+                            names.append("typed entries")
+                    if periods_found:
+                        pick = next((i for i, p in enumerate(periods_found) if p["end"] == d_to.isoformat()), len(periods_found) - 1)
+                        vals, ev = dict(periods_found[pick]["values"]), dict(periods_found[pick]["evidence"])
+                        st.session_state[f"per_{cid}"], st.session_state[f"pick_{cid}"] = periods_found, pick
+                    if not vals and kind not in BOOK_KINDS and not periods_found:
+                        vals, ev, m2, n2 = extract_from_files(files or [])
+                        msgs += m2
+                        names += n2
+                    st.session_state[f"ai_{cid}"], st.session_state[f"ev_{cid}"] = vals, ev
+                    st.session_state[f"msg_{cid}"], st.session_state[f"src_{cid}"] = msgs, names
+                    st.session_state[f"aud_{cid}"] = audit
+                    st.session_state.version = st.session_state.get("version", 0) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Reading stopped: {type(e).__name__}: {str(e)[:200]}. If the message mentions the model, "
+                             "set GROQ_VISION_MODEL in Secrets to a vision model listed in the Groq console.")
         for m in st.session_state.get(f"msg_{cid}", []):
             st.warning(m)
+        audit = st.session_state.get(f"aud_{cid}")
+        rz = st.session_state.get(f"rz_{cid}")
+        if audit:
+            st.success(f"Cash book read: {audit['rows']} entries on {audit['days']} day(s) inside {d_from:%d/%m/%Y} to {d_to:%d/%m/%Y}.")
+            if audit["skipped_no_date"] or audit["outside"]:
+                st.info(f"Ignored {audit['outside']} entries dated outside the period and {audit['skipped_no_date']} with no readable date.")
+            if audit["uncategorised"]:
+                st.warning(f"{audit['uncategorised']} entries could not be classified. They are left out: please check them.")
+            if audit["flagged"]:
+                with st.expander(f"⚠️ {len(audit['flagged'])} day(s) where the Mizaan (daily balance) does not agree"):
+                    st.markdown("\n".join(f"- {x}" for x in audit["flagged"][:60]))
+            if audit["last_close"] is not None:
+                st.caption(f"Book closing balance on the last day read: Rs {audit['last_close']:,.0f}. Net bank deposits (+ withdrawn / - deposited): "
+                           f"Rs {audit['bank_net']:,.0f}.")
+        if rz and rz["rows"]:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["page", "date", "particulars", "english", "category", "jama_in", "naam_out"])
+            w.writerows([[r.get("page", ""), r["date"], r["particulars"], r["english"], r["category"], r["jama"], r["naam"]] for r in rz["rows"]])
+            st.download_button("⬇️ Download all entries read (CSV)", "\ufeff" + buf.getvalue(), "cashbook_entries.csv", "text/csv")
+            for nm, tt in rz["files"]:
+                if rz["done"].get(nm, 0) < tt:
+                    st.info(f"{nm}: read {rz['done'].get(nm, 0)} of {tt} pages. Press 'Continue reading next pages' for the rest; "
+                            "totals update each time.")
+        per = st.session_state.get(f"per_{cid}") or []
+        if per:
+            st.markdown(f"**📚 {len(per)} period(s) found in the file**")
+            show([["Period", "Ends", "Months", "Fields found"]] + [[p["label"], p["end"], str(p["months"]), str(len(p["values"]))] for p in per])
+            labels_ = [f"{p['label']} (ends {p['end']})" for p in per]
+            choice_i = st.selectbox("Fill the form below with", range(len(per)), format_func=lambda i: labels_[i],
+                                    index=st.session_state.get(f"pick_{cid}", 0), key=f"pickbox_{cid}")
+            if choice_i != st.session_state.get(f"pick_{cid}", 0):
+                st.session_state[f"pick_{cid}"] = choice_i
+                st.session_state[f"ai_{cid}"], st.session_state[f"ev_{cid}"] = dict(per[choice_i]["values"]), dict(per[choice_i]["evidence"])
+                st.session_state.version = st.session_state.get("version", 0) + 1
+                st.rerun()
+            if len(per) > 1 and st.button(f"💾 Save all {len(per)} periods now (opening balances carried forward)", width="stretch",
+                                          key=f"saveall_{cid}"):
+                for line in save_all_periods(db, cid, per, co):
+                    st.write("• " + line)
+                st.info("Open Statements or Dashboard to see the results. Existing periods were not changed.")
     found = st.session_state.get(f"ai_{cid}", {})
     if found:
         start.update(found)
@@ -1276,9 +1776,9 @@ def page_entry(db, cid, co, can_edit):
                    "correct anything wrong, then save.")
         with st.expander("🔎 What was filled, and where it came from", expanded=True):
             ev = st.session_state.get(f"ev_{cid}", {})
-            show([["Field", "Value", "Evidence"]] + [[EXTRACT_FIELDS[k], f"{v:,.0f}", ev.get(k, "")] for k, v in found.items()])
-    elif read:
-        st.info("No figures could be read. Try a clearer photo or type the entries.")
+            show([["Field", "Value (Rs)", "Evidence"]] + [[EXTRACT_FIELDS.get(k, k), f"{v:,.0f}", ev.get(k, "")] for k, v in found.items()])
+    elif st.session_state.get(f"msg_{cid}") is not None and not found:
+        st.info("No figures could be read. Try a clearer scan, a smaller page range, or type the entries.")
 
     values = {}
     prefix = f"{cid}_{choice}_{st.session_state.get('version', 0)}_{'' if editing else max(earlier, default='')}"
@@ -1324,9 +1824,11 @@ def page_entry(db, cid, co, can_edit):
         if bad_amounts:
             st.error("These boxes are not numbers: " + ", ".join(bad_amounts) + ". Use digits and commas only.")
             return
-        record = {**values, "months": PERIODS[ptype], "end": end.isoformat(),
+        record = {**values, "months": min(months, 36), "start": d_from.isoformat(), "end": end.isoformat(),
                   "sources": st.session_state.get(f"src_{cid}", [])}
         errors = [f"{k}: cannot be negative" for k, v in values.items() if v < 0 and k not in ("cash", "taxp")]
+        if months > 12:
+            errors.append("A period can be at most 12 months. Save each year separately.")
         if values["cash_sales"] + values["credit_sales"] <= 0:
             errors.append("Enter sales for the period.")
         for k, (label, *_) in ASSETS.items():
@@ -1348,7 +1850,7 @@ def page_entry(db, cid, co, can_edit):
                 saved.pop(choice, None)
             saved[record["end"]] = record
         db.update(change)
-        for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}"):
+        for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}", f"aud_{cid}", f"per_{cid}", f"pick_{cid}"):
             st.session_state.pop(key, None)
         r = compute(record)
         st.success(f"Saved. Sales {compact(r['sales'])}, net profit {compact(r['profit'])}, cash {compact(r['cash'])}.")
@@ -2208,7 +2710,7 @@ def scenario_rows(base, a):
         year = months[-12:]
         out.append((sum(m[1]["sales"] for m in year), sum(m[1]["profit"] for m in year), year[-1][1]["cash"], peak))
     names = ["Final year sales", "Final year profit", "Closing cash", "Peak running finance"]
-    return [[AMOUNT_NOTE, *cases]] + [[n, *[money(case[i]) for case in out]] for i, n in enumerate(names)]
+    return [[amt_head(), *cases]] + [[n, *[money(case[i]) for case in out]] for i, n in enumerate(names)]
 
 def page_forecast(db, cid, co):
     hero("🔮 Forecast and projected financials", 'Month by month projections built on your own assumptions.')
@@ -2217,7 +2719,7 @@ def page_forecast(db, cid, co):
     if predicted:
         dates, items = predicted
         st.subheader("📈 Predicted from your past records")
-        show([[AMOUNT_NOTE, *dates, "Confidence"]] +
+        show([[amt_head(), *dates, "Confidence"]] +
              [[name, *map(money, values), confidence] for name, (values, confidence) in items.items()])
         st.caption("Straight-line trend of saved periods. It does not know about seasons, price shocks or one-off "
                    "events. The projected statements below use the assumptions you set.")
@@ -2392,6 +2894,31 @@ def main():
         if st.session_state.get("cid") not in mine:
             st.session_state.cid = next(iter(mine))
         cid = st.sidebar.selectbox("Business", list(mine), format_func=lambda c: mine[c]["name"], key="cid")
+    st.session_state["_biz"] = mine[cid]["name"] if cid else ""
+    role = info["role"]
+    with st.sidebar.expander("⚙️ Add, rename or delete business"):
+        if role in ("SME Owner", "Accountant", "Admin"):
+            qn = st.session_state.get("qa_n", 0)
+            new_name = st.text_input("New business name", key=f"qa_name_{qn}")
+            if st.button("➕ Add business", key="qa_add", width="stretch") and new_name.strip():
+                new_id = uuid.uuid4().hex[:10]
+                rec = {"name": new_name.strip(), "entity_type": ENTITY_TYPES[0], "sector": "Other", "city": "", "owner": user,
+                       "access": {}, "periods": {}}
+                db.update(lambda d: d["companies"].update({new_id: rec}))
+                st.session_state.new_cid, st.session_state.qa_n = new_id, qn + 1
+                st.rerun()
+        if cid and access_level(mine[cid], user, role) == "owner":
+            st.divider()
+            new_label = st.text_input("Rename selected business", mine[cid]["name"], key=f"qr_{cid}")
+            if st.button("✏️ Save new name", key=f"qrs_{cid}", width="stretch") and new_label.strip():
+                db.update(lambda d: d["companies"][cid].update(name=new_label.strip()))
+                st.toast("Name updated", icon="✅")
+                st.rerun()
+            if st.checkbox("Delete this business and ALL its data", key=f"qd_{cid}"):
+                if st.button("Confirm delete", key=f"qdc_{cid}", width="stretch"):
+                    db.update(lambda d: d["companies"].pop(cid, None))
+                    st.rerun()
+        st.caption("More details (address, email, sharing) are under My businesses.")
     pages = ["🏢 My businesses", "📝 Data entry", "📊 Dashboard", "📑 Statements", "🧮 Ratios",
              "🔬 Analysis", "🏅 Credit rating", "🎯 Bank-Ready Score", "🏦 Borrowing needs", "⚡ Quick estimate", "🔮 Forecast",
              "📦 Bank documents", "🤖 RAG advisor", "🔌 Integrations"]
