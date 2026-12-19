@@ -1050,10 +1050,30 @@ def page_companies(db, user):
                     db.update(lambda d: d["companies"].update({cid: record}))
                     st.session_state.new_cid = cid  # applied before the sidebar is drawn
                     st.rerun()
-    for cid, co in db.data["companies"].items():
-        if access_level(co, user) != "owner":
-            continue
-        with st.expander(f"👥 Sharing and rights: {co['name']}"):
+    role = info.get("role")
+    owned = {c: v for c, v in db.data["companies"].items() if access_level(v, user, role) == "owner"}
+    if owned:
+        st.subheader("⚙️ Manage my businesses")
+        st.caption("Open a business to change its details, share it, clear its figures or delete it.")
+    for cid, co in owned.items():
+        with st.expander(f"⚙️ {co['name']}  ·  {len(co['periods'])} period(s)"):
+            st.markdown("**✏️ Business details**")
+            with st.form(f"edit{cid}"):
+                name = st.text_input("Business name", co["name"])
+                c1, c2 = st.columns(2)
+                sector = c1.selectbox("Sector", SECTORS, index=SECTORS.index(co["sector"]) if co.get("sector") in SECTORS else 0)
+                city = c2.text_input("City", co.get("city", ""))
+                c1, c2 = st.columns(2)
+                ntn = c1.text_input("NTN (optional)", co.get("ntn", ""))
+                age = c2.number_input("Years in business", 0, 200, int(co.get("age", 0)))
+                if st.form_submit_button("💾 Save changes", type="primary", width="stretch"):
+                    if not name.strip():
+                        st.error("Business name cannot be empty.")
+                    else:
+                        db.update(lambda d, cid=cid: d["companies"][cid].update(
+                            {"name": name.strip(), "sector": sector, "city": city, "ntn": ntn, "age": int(age)}))
+                        st.rerun()
+            st.markdown("**👥 Sharing and rights**")
             for other, level in co["access"].items():
                 st.write(f"• **{other}**: {level}")
             c1, c2, c3 = st.columns([2, 1, 1])
@@ -1061,7 +1081,7 @@ def page_companies(db, user):
             level = c2.selectbox("Right", ["viewer (read only)", "editor (data entry)", "remove"], key=f"l{cid}")
             if c3.button("Apply", key=f"a{cid}", width="stretch"):
                 target = db.data["users"].get(other)
-                if not target or other == user:
+                if not target or other == co["owner"]:
                     st.error("No other user with that username.")
                 elif level.startswith("editor") and target["role"] == "Banker":
                     st.error("Bankers can only be viewers.")
@@ -1074,10 +1094,23 @@ def page_companies(db, user):
                             acc[other] = level.split()[0]
                     db.update(change)
                     st.rerun()
-            if st.checkbox("Delete this business and all its data", key=f"del{cid}"):
-                if st.button("Confirm delete", key=f"dc{cid}"):
-                    db.update(lambda d, cid=cid: d["companies"].pop(cid, None))
-                    st.rerun()
+            st.markdown("**🗑️ Delete**")
+            st.caption("Deleting cannot be undone. Download any bank documents you need first.")
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.checkbox("Delete all figures, files and assumptions (keep the business)", key=f"clr{cid}"):
+                    if st.button("Confirm: delete figures", key=f"cc{cid}", width="stretch"):
+                        def wipe(d, cid=cid):
+                            for k in ("periods", "docs", "assumptions"):
+                                d["companies"][cid].pop(k, None)
+                            d["companies"][cid]["periods"] = {}
+                        db.update(wipe)
+                        st.rerun()
+            with c2:
+                if st.checkbox("Delete this business and all its data", key=f"del{cid}"):
+                    if st.button("Confirm: delete business", key=f"dc{cid}", width="stretch"):
+                        db.update(lambda d, cid=cid: d["companies"].pop(cid, None))
+                        st.rerun()
 
 def show_integrity(d):
     icons = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
