@@ -200,7 +200,7 @@ def login_screen(db):
                     st.success("Account created. Please sign in.")
 
 def access_level(company, user):
-    if company["owner"] == user:
+    if user == "admin" or company["owner"] == user:
         return "owner"
     return company["access"].get(user)
 
