@@ -763,14 +763,14 @@ def book_category(text):
             return cat
     return "Uncategorised"
 
-def prep_image(data, max_side=850):
+def prep_image(data, max_side=640):
     img = Image.open(io.BytesIO(data)).convert("RGB")
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=65)
+    img.save(buf, "JPEG", quality=55)
     return buf.getvalue()
 
-def groq_vision(image_bytes, prompt, max_tokens=1500, system=None):
+def groq_vision(image_bytes, prompt, max_tokens=900, system=None):
     """Call Groq vision model within free-tier 6K TPM limits."""
     key = secret("GROQ_API_KEY")
     if not key:
@@ -781,20 +781,22 @@ def groq_vision(image_bytes, prompt, max_tokens=1500, system=None):
         {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]
     last = None
     for model in dict.fromkeys(models):
-        for attempt in range(4):
+        for attempt in range(2):
             try:
-                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 1500)}
+                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 900)}
                 if "qwen" in model.lower():
                     kwargs["reasoning_effort"] = "none"
                 reply = Groq(api_key=key).chat.completions.create(**kwargs)
                 content = reply.choices[0].message.content or ""
-                time.sleep(12)
+                time.sleep(10)
                 return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             except Exception as e:
                 last = e
                 text = str(e).lower()
-                if "rate" in text or "429" in text or "503" in text or "timeout" in text:
-                    time.sleep(25 * (attempt + 1))
+                if "per day" in text or "tpd" in text or "rpd" in text:
+                    raise RuntimeError("Groq daily free limit reached. Try tomorrow or update GROQ_API_KEY.")
+                if attempt == 0 and ("rate" in text or "429" in text or "503" in text or "timeout" in text):
+                    time.sleep(61)
                     continue
                 break
     raise last
@@ -1051,8 +1053,37 @@ def save_all_periods(db, cid, periods, co):
 def integrity_flags(rec):
     return [label for label, status, _ in integrity(rec) if status == "fail"]
 
+def parse_text_roznamcha(text, last_date):
+    """Parse selectable text from a digital Roznamcha PDF without using vision API tokens."""
+    rows, current = [], last_date
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m_date = re.search(r"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})", line)
+        if m_date:
+            d = parse_iso(m_date.group(1))
+            if d:
+                current = d
+        if re.search(r"(?i)^(tafseel|particulars|date|page\s+\d+|roznamcha|al-madina)", line):
+            continue
+        nums = [to_number(x) for x in re.findall(r"(?:Rs\.?\s*)?\(?[\d,]+(?:\.\d+)?\)?", line) if re.search(r"\d", x)]
+        nums = [n for n in nums if n > 0 and n not in (2024, 2025, 2026)]
+        if not nums:
+            continue
+        cat = book_category(line)
+        if len(nums) >= 2:
+            jama, naam = nums[0], nums[1]
+        else:
+            inflow_cats = ("Opening_Balance", "Cash_Sales", "Khata_Collection", "Daily_Total")
+            jama = nums[0] if cat in inflow_cats else 0.0
+            naam = 0.0 if jama > 0 else nums[0]
+        rows.append({"date": current, "particulars": line[:120], "english": line[:120],
+                     "category": cat, "jama": jama, "naam": naam})
+    return rows
+
 def run_book(cid, files, kind, d_from, d_to, batch, resume):
-    """Read cash-book files (PDF pages, photos, Excel). Pages are read in batches and kept in the session."""
+    """Read cash-book files (text PDFs instantly; scanned PDFs/photos via vision in batches)."""
     state = st.session_state.get(f"rz_{cid}") if resume else None
     if not state:
         state = {"rows": [], "done": {}, "files": []}
@@ -1068,22 +1099,30 @@ def run_book(cid, files, kind, d_from, d_to, batch, resume):
             if ext == "pdf":
                 total = pdf_page_count(data)
                 done = state["done"].get(f.name, 0)
-                bar = st.progress(0.0, text=f"{f.name}: reading pages {done + 1}-{min(done + pages_left, total)} of {total}")
+                reader = PdfReader(io.BytesIO(data))
+                sample_text = "".join((reader.pages[i].extract_text() or "") for i in range(min(3, total))).strip()
+                is_text_pdf = len(sample_text) >= 80
+                limit = total if is_text_pdf else min(done + pages_left, total)
+                bar = st.progress(0.0, text=f"{f.name}: reading pages {done + 1}-{limit} of {total}")
                 last_date = state["rows"][-1]["date"] if state["rows"] else None
-                n = 0
-                while done < total and pages_left > 0:
-                    try:
-                        rows = read_book_image(render_pdf_page(data, done), last_date, kind, year)
-                    except Exception as e:
-                        msgs.append(f"{f.name} page {done + 1}: {str(e)[:150]}")
-                        rows = []
+                while done < limit:
+                    if is_text_pdf:
+                        rows = parse_text_roznamcha(reader.pages[done].extract_text() or "", last_date)
+                    else:
+                        try:
+                            rows = read_book_image(render_pdf_page(data, done, zoom=1.2), last_date, kind, year)
+                        except Exception as e:
+                            msgs.append(f"{f.name} page {done + 1}: {str(e)[:150]}")
+                            rows = []
+                        pages_left -= 1
                     for r in rows:
                         r["page"] = done + 1
                     state["rows"] += rows
                     last_date = rows[-1]["date"] if rows and rows[-1]["date"] else last_date
-                    done, pages_left, n = done + 1, pages_left - 1, n + 1
+                    done += 1
                     state["done"][f.name] = done
-                    bar.progress(min(done / total, 1.0), text=f"{f.name}: page {done} of {total}")
+                    if done % 5 == 0 or done == limit:
+                        bar.progress(min(done / total, 1.0), text=f"{f.name}: page {done} of {total}")
                 state["files"] = [x for x in state["files"] if x[0] != f.name] + [(f.name, total)]
                 names.append(f.name)
             elif ext in ("jpg", "jpeg", "png", "webp", "bmp", "gif"):
@@ -1123,7 +1162,6 @@ def run_book(cid, files, kind, d_from, d_to, batch, resume):
     pending = [(n, t, state["done"].get(n, 0)) for n, t in state["files"] if state["done"].get(n, 0) < t]
     return vals, ev, msgs, names, audit, pending
 
-def figures_text(r, x):
     """Compact, anonymous summary sent to the AI (no names or tax numbers)."""
     keys = ["sales", "gross", "ebitda", "profit", "cash", "ar", "inv", "ap", "stb", "ltl", "equity", "cfo"]
     return json.dumps({
