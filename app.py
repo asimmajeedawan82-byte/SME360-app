@@ -763,14 +763,7 @@ def book_category(text):
             return cat
     return "Uncategorised"
 
-def prep_image(data, max_side=640):
-    img = Image.open(io.BytesIO(data)).convert("RGB")
-    img.thumbnail((max_side, max_side))
-    buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=55)
-    return buf.getvalue()
-
-def groq_vision(image_bytes, prompt, max_tokens=900, system=None):
+def groq_vision(image_bytes, prompt, max_tokens=1500, system=None):
     """Call Groq vision model within free-tier 6K TPM limits."""
     key = secret("GROQ_API_KEY")
     if not key:
@@ -783,12 +776,12 @@ def groq_vision(image_bytes, prompt, max_tokens=900, system=None):
     for model in dict.fromkeys(models):
         for attempt in range(2):
             try:
-                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 900)}
+                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 1500)}
                 if "qwen" in model.lower():
                     kwargs["reasoning_effort"] = "none"
                 reply = Groq(api_key=key).chat.completions.create(**kwargs)
                 content = reply.choices[0].message.content or ""
-                time.sleep(10)
+                time.sleep(12)
                 return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             except Exception as e:
                 last = e
@@ -800,6 +793,7 @@ def groq_vision(image_bytes, prompt, max_tokens=900, system=None):
                     continue
                 break
     raise last
+
 
 def vision_text(image_bytes):
     """Read an image of a khata page, receipt, statement or balance sheet."""
@@ -835,32 +829,6 @@ BOOK_SYSTEM = (
     "udhaar customers = Khata_Collection (not a sale). Never invent rows or amounts; if illegible use 0 and write "
     "[illegible] in particulars.")
 
-def read_book_image(image_bytes, last_date, kind, year, tries=3):
-    """One page picture -> list of row dicts. Retries bad JSON."""
-    unit = {"daily": "day", "weekly": "week", "monthly": "month", "quarterly": "quarter"}[kind]
-    prompt = (f"Each date on this book is a {unit}. The year is {year} unless the page shows another. Last date seen "
-              f"on the previous page: {last_date or 'unknown'}. Extract every row on this page.")
-    last_error = None
-    for _ in range(tries):
-        try:
-            raw = groq_vision(image_bytes, prompt, 5000, BOOK_SYSTEM)
-            data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
-            rows, current = [], last_date
-            for r in data.get("rows", []):
-                day = parse_iso(r.get("date")) or current  # a row without a date belongs to the day above it
-                current = day
-                text = f"{r.get('particulars', '')} {r.get('english', '')}"
-                cat = r.get("category") if r.get("category") in BOOK_CATS else "Uncategorised"
-                rule = book_category(text)
-                if cat == "Uncategorised" or (rule in BALANCE_CATS and cat not in BALANCE_CATS):
-                    cat = rule
-                rows.append({"date": day, "particulars": str(r.get("particulars", ""))[:120],
-                             "english": str(r.get("english", ""))[:120], "category": cat,
-                             "jama": to_number(r.get("jama")), "naam": to_number(r.get("naam"))})
-            return rows
-        except (ValueError, TypeError, AttributeError) as e:
-            last_error = e
-    raise ValueError(f"page could not be read as a table ({type(last_error).__name__})")
 
 def sheet_book_rows(data, ext, year):
     """Cash book kept in Excel/CSV: find the date, particulars, jama and naam columns by their headings."""
