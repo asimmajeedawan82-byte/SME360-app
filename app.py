@@ -78,7 +78,10 @@ EXTRACT_FIELDS = dict(OPENING + TRADING + CLOSING + FUNDING + ASSET_FIELDS +
                        ("cogs", "Cost of sales / cost of goods sold as reported"),
                        ("opex_total", "Total operating expenses when no breakdown is given"),
                        ("fixed_cost", "Fixed assets at cost, if only a total is given"),
-                       ("fixed_accdep", "Accumulated depreciation on those fixed assets")])
+                       ("fixed_accdep", "Accumulated depreciation on those fixed assets"),
+                       ("other_expense", "Any other expense, miscellaneous or unclassified, that fits no other expense key"),
+                       ("charity", "Zakat, sadqa, donations (treated as owner's drawings)"),
+                       ("advance_paid", "Advances, security deposits or committee (ROSCA) instalments paid during the period (not an expense)")])
 UPLOAD_TYPES = ["pdf", "jpg", "jpeg", "png", "webp", "bmp", "gif", "xlsx", "xlsm", "csv", "tsv", "txt", "md", "json", "docx"]
 
 # ───────────────────────── 2. SECURE STORAGE ─────────────────────────
@@ -231,7 +234,7 @@ def access_level(company, user, role=""):
 def compute(d):
     """Turn one period of simple inputs into P&L, balance sheet, cash flow and asset schedule."""
     g = lambda k: float(d.get(k, 0) or 0)
-    months = int(d["months"])
+    months = float(d["months"])
     fa, dep_cost, dep_other, additions, disposed_nbv = {}, 0.0, 0.0, 0.0, 0.0
     for k, (label, _, to_cogs) in ASSETS.items():
         oc, od, add = g(f"cost_{k}"), g(f"accdep_{k}"), g(f"add_{k}")
@@ -276,7 +279,7 @@ def compute(d):
     ca = cash + g("c_ar") + g("c_inv") + g("c_oca")
     cl = g("c_ap") + g("c_ocl") + taxp + g("c_stb") + cpltd
     return {
-        "months": months, "sales": sales, "cash_sales": g("cash_sales"), "credit_sales": g("credit_sales"),
+        "months": months, "days": int(round(months * 30.4375)), "sales": sales, "cash_sales": g("cash_sales"), "credit_sales": g("credit_sales"),
         "open_inv": g("inv"), "purchases": g("purchases"), "direct": g("direct"), "dep_cost": dep_cost,
         "cogs": cogs, "gross": gross, "admin": g("admin"), "selling": g("selling"), "dep_other": dep_other,
         "other_income": g("other_income"), "gain": gain, "ebit": ebit, "finance": finance, "pbt": pbt,
@@ -505,9 +508,10 @@ def trend_predictions(records, ahead=4):
     ends = [dt.date.fromisoformat(d["end"]) for d in records]
     x = np.array([(e - ends[0]).days / 365.25 for e in ends])
     months = results[-1]["months"]
+    step = max(int(round(months)), 1)
     dates = []
     for i in range(1, ahead + 1):
-        y, m = divmod(ends[-1].year * 12 + ends[-1].month + months * i, 12)
+        y, m = divmod(ends[-1].year * 12 + ends[-1].month + step * i, 12)
         dates.append(dt.date(y, m + 1, 1) - dt.timedelta(days=1))  # month end
     future = np.array([(d - ends[0]).days / 365.25 for d in dates])
     out = {}
@@ -703,16 +707,23 @@ def extract_from_files(files):
 
 # ───────────────────────── 8B. CASH BOOK (ROZNAMCHA) AND MULTI-YEAR READERS ─────────────────────────
 import csv
+import math
 try:
-    import pymupdf  # renders scanned PDF pages as pictures
+    import pymupdf  # renders PDF pages and reads text positions
 except ImportError:  # falls back to the pictures stored inside the PDF
     pymupdf = None
 
 KINDS = {"Daily cash book (Roznamcha)": "daily", "Weekly records": "weekly", "Monthly records": "monthly",
          "Quarterly records": "quarterly", "Yearly summary or combined Excel (one or more years)": "yearly"}
 BOOK_KINDS = {"daily", "weekly", "monthly", "quarterly"}
-BOOK_CATS = ["Opening_Balance", "Closing_Balance", "Daily_Total", "Cash_Sales", "Khata_Collection", "Inventory_Purchase",
-             "Operating_Expense", "Owner_Drawings", "Committee_ROSCA", "Bank_Transfer", "Charity", "Uncategorised"]
+# one letter per kind of cash book entry: short for the AI (fewer output tokens), full name inside the app
+CODES = {"O": "Opening_Balance", "C": "Closing_Balance", "T": "Daily_Total", "S": "Cash_Sales", "K": "Khata_Collection",
+         "P": "Inventory_Purchase", "D": "Direct_Expense", "E": "Operating_Expense", "L": "Selling_Expense",
+         "F": "Finance_Cost", "X": "Tax_Paid", "N": "Loan_Received", "R": "Loan_Repaid", "A": "Capital_Introduced",
+         "W": "Owner_Drawings", "H": "Charity", "M": "Committee_ROSCA", "B": "Bank_Transfer", "Q": "Asset_Purchase",
+         "Z": "Asset_Sale", "I": "Other_Income", "G": "Advance_Deposit", "U": "Uncategorised"}
+CAT_CODE = {v: k for k, v in CODES.items()}
+BOOK_CATS = list(CODES.values())
 BALANCE_CATS = {"Opening_Balance", "Closing_Balance", "Daily_Total"}
 BOOK_RULES = [
     ("Daily_Total", r"mizaan|میزان|\bdaily total\b|\bgrand total\b"),
@@ -720,17 +731,34 @@ BOOK_RULES = [
     ("Closing_Balance", r"baqaya\s*badast|بقایا بدست|closing|c/f|carried forward"),
     ("Committee_ROSCA", r"committee|کمیٹی|\bbc\b"),
     ("Charity", r"sadqa|صدقہ|zakat|زکوٰۃ|charity|khairat|donation"),
-    ("Owner_Drawings", r"ghar|گھر|personal|drawing|zaati|ذاتی|bachon|school fee"),
+    ("Owner_Drawings", r"ghar|گھر|personal|drawing|zaati|ذاتی|bachon|school fee|home expense"),
+    ("Loan_Received", r"loan (received|liya|disburse)|qarz(a)? liya|financing received"),
+    ("Loan_Repaid", r"instal+ment|kist|qist|loan (repay|return)|qarz(a)? wapas|loan payment"),
+    ("Tax_Paid", r"\btax\b|fbr|income tax|sales tax|withholding|\bwht\b|ٹیکس|challan"),
+    ("Finance_Cost", r"mark-?up|finance charge|bank charge|interest|profit paid|loan profit|سود"),
+    ("Capital_Introduced", r"capital|sarmaya|سرمایہ|owner invest|partner invest"),
+    ("Asset_Sale", r"(sold|sale of|asset sale).*(machine|vehicle|car|furniture|plant)|scrap sale"),
+    ("Asset_Purchase", r"machine|machinery|plant\b|vehicle|motorcycle|rickshaw|truck|furniture|fixture|computer|laptop|"
+                       r"generator|renovation|construction|building|godown|\bac\b|air condition"),
     ("Bank_Transfer", r"bank|بینک|deposit|withdraw|cheque|chq|easypaisa|jazzcash|transfer"),
+    ("Advance_Deposit", r"advance|security|zamanat|ضمانت|pagri"),
     ("Khata_Collection", r"khata|کھاتہ|wasooli|وصولی|recovery|udhaar\s*(wapsi|received)"),
     ("Inventory_Purchase", r"maal|مال|khareed|خرید|purchase|stock|supplier|wholesale|karyana"),
+    ("Selling_Expense", r"advert|ishtihar|commission paid|delivery|marketing|banner|packing|packaging"),
+    ("Direct_Expense", r"labou?r|freight|cartage|dyeing|stitching|silai|production|factory|loading|unloading|raw material"),
+    ("Other_Income", r"other income|rent received|kiraya wasool|profit received|interest received|misc(ellaneous)? income"),
     ("Cash_Sales", r"naqad|نقد|bikri|بکری|sale|sales|rozana"),
     ("Operating_Expense", r"kiraya|کرایہ|rent|bijli|بجلی|bill|tankhwah|تنخواہ|salary|wages|mazdoor|transport|bhara|"
-                          r"packing|chai|repair|maintenance|gas|internet|petrol|expense|kharcha|خرچہ"),
+                          r"chai|repair|maintenance|gas|internet|petrol|expense|kharcha|خرچہ"),
 ]
+ASSET_WORDS = [("vehicle", r"vehicle|car\b|bike|motorcycle|rickshaw|truck|van\b|loader"),
+               ("furniture", r"furniture|fixture|computer|laptop|shelf|rack|fan\b|cooler|\bac\b|air condition"),
+               ("building", r"building|shop|construction|renovation|godown"), ("land", r"\bland\b|plot")]
 FINANCE_WORDS = r"mark-?up|finance charge|bank charge|interest|profit paid|loan profit|سود"
 _URDU_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-VISION_MODELS = ["qwen/qwen3.8-27b"]
+# The model your team found available first; the others add separate token-per-minute allowances
+VISION_MODELS = ["qwen/qwen3.8-27b", "meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct"]
+TPM_LIMIT = 6000  # free-tier tokens per minute for each model; set GROQ_TPM_LIMIT in Secrets if your plan is higher
 
 def to_number(value):
     if value is None:
@@ -754,6 +782,12 @@ def parse_iso(text, year_hint=None):
             return dt.datetime.strptime(t[:20], fmt).date().isoformat()
         except ValueError:
             pass
+    m = re.fullmatch(r"(\d{1,2})[/\-.](\d{1,2})", t)  # day/month without a year: use the period's year
+    if m and year_hint:
+        try:
+            return dt.date(int(year_hint), int(m.group(2)), int(m.group(1))).isoformat()
+        except ValueError:
+            return None
     return None
 
 def book_category(text):
@@ -763,42 +797,133 @@ def book_category(text):
             return cat
     return "Uncategorised"
 
-def groq_vision(image_bytes, prompt, max_tokens=1500, system=None):
-    """Call Groq vision model within free-tier 6K TPM limits."""
+def asset_kind(text):
+    low = (text or "").lower()
+    return next((k for k, pat in ASSET_WORDS if re.search(pat, low)), "plant")
+
+def prep_image(data, max_side=1100, quality=72):
+    img = Image.open(io.BytesIO(data)).convert("L")  # grey: smaller file, same text
+    img.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+# ---- Groq vision with rate-limit awareness (tokens per minute, per model) ----
+class TooLarge(Exception):
+    def __init__(self, requested, limit):
+        super().__init__(f"request of {requested} tokens exceeds the limit of {limit} per minute")
+        self.requested, self.limit = requested, limit
+
+_USAGE, _COOL, _DEAD, _EST = {}, {}, set(), {}
+
+def _seconds_in(message):
+    """'try again in 1m3.5s' / '7.2s' / '450ms' -> seconds."""
+    m = re.search(r"try again in\s*((?:\d+(?:\.\d+)?(?:ms|m|s|h))+)", message)
+    if not m:
+        return 20.0
+    total = 0.0
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|m|s|h)", m.group(1)):
+        total += float(num) * {"ms": .001, "s": 1, "m": 60, "h": 3600}[unit]
+    return total
+
+def _sleep(seconds, cb=None, note="Waiting for the Groq free-tier limit"):
+    end = time.time() + seconds
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return
+        if cb:
+            cb(left, note)
+        time.sleep(min(1.0, left))
+
+def _used(model, now):
+    _USAGE[model] = [(t, n) for t, n in _USAGE.get(model, []) if now - t < 60]
+    return sum(n for _, n in _USAGE[model])
+
+def _wait_for_room(model, tpm, now):
+    """Seconds until this model's minute window has room for another page."""
+    need = _EST.get(model, 3500)
+    hist = sorted(_USAGE.get(model, []))
+    used = sum(n for _, n in hist)
+    for t, n in hist:
+        if used + need <= tpm:
+            return 0.0
+        used -= n
+        wait = t + 60 - now
+        if used + need <= tpm:
+            return max(wait, 0.0)
+    return 0.0 if used + need <= tpm else 60.0
+
+def groq_vision(image_bytes, prompt, max_tokens=1200, system=None, wait_cb=None, side=1100):
+    """One Groq vision call that never exceeds the per-minute token limit: it paces itself, rotates between
+    models, waits when told to, and raises TooLarge when a single picture is too big (caller shrinks it)."""
     key = secret("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY is missing in Secrets")
-    url = "data:image/jpeg;base64," + base64.b64encode(prep_image(image_bytes)).decode()
-    models = ([secret("GROQ_VISION_MODEL")] if secret("GROQ_VISION_MODEL") else []) + VISION_MODELS
+    tpm = int(secret("GROQ_TPM_LIMIT") or TPM_LIMIT)
+    configured = [m.strip() for m in str(secret("GROQ_VISION_MODEL") or "").split(",") if m.strip()]
+    models = [m for m in dict.fromkeys(configured + VISION_MODELS) if m not in _DEAD]
+    url = "data:image/jpeg;base64," + base64.b64encode(prep_image(image_bytes, side)).decode()
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": [
         {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]
     last = None
-    for model in dict.fromkeys(models):
-        for attempt in range(2):
-            try:
-                kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 1500)}
-                if "qwen" in model.lower():
-                    kwargs["reasoning_effort"] = "none"
-                reply = Groq(api_key=key).chat.completions.create(**kwargs)
-                content = reply.choices[0].message.content or ""
-                time.sleep(12)
-                return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-            except Exception as e:
-                last = e
-                text = str(e).lower()
-                if "per day" in text or "tpd" in text or "rpd" in text:
-                    raise RuntimeError("Groq daily free limit reached. Try tomorrow or update GROQ_API_KEY.")
-                if attempt == 0 and ("rate" in text or "429" in text or "503" in text or "timeout" in text):
-                    time.sleep(61)
-                    continue
-                break
-    raise last
-
+    for _ in range(14):
+        now = time.time()
+        live = [m for m in models if m not in _DEAD]
+        if not live:
+            raise RuntimeError(f"No Groq vision model is available on this key ({str(last)[:150]}). "
+                               "Set GROQ_VISION_MODEL in Secrets to a vision model shown in the Groq console.")
+        cooling = {m: _COOL.get(m, 0) - now for m in live}
+        ready = [m for m in live if cooling[m] <= 0]
+        if not ready:
+            wait = min(cooling.values())
+            if wait > 120:
+                raise RuntimeError("The Groq free daily limit is used up for every model. Try again later or use a key with higher limits.")
+            _sleep(wait + 0.5, wait_cb)
+            continue
+        model = min(ready, key=lambda m: _wait_for_room(m, tpm, now))
+        room = _wait_for_room(model, tpm, now)
+        if room > 0:
+            _sleep(room + 0.3, wait_cb, "Pacing to the Groq tokens-per-minute limit")
+        kwargs = {"model": model, "temperature": 0, "messages": messages, "max_completion_tokens": min(max_tokens, 1500)}
+        if "qwen" in model.lower():
+            kwargs["reasoning_effort"] = "none"
+        try:
+            reply = Groq(api_key=key).chat.completions.create(**kwargs)
+            used = getattr(getattr(reply, "usage", None), "total_tokens", None) or 3500
+            _USAGE.setdefault(model, []).append((time.time(), used))
+            _EST[model] = used
+            return re.sub(r"<think>.*?</think>", "", reply.choices[0].message.content or "", flags=re.DOTALL).strip()
+        except Exception as e:
+            last, text = e, str(e)
+            low = text.lower()
+            m = re.search(r"limit (\d+), requested (\d+)", low)
+            if "request too large" in low or "reduce your message size" in low or (m and int(m.group(2)) > int(m.group(1))):
+                raise TooLarge(int(m.group(2)) if m else tpm * 2, int(m.group(1)) if m else tpm)
+            if "429" in low or "rate limit" in low or "rate_limit" in low:
+                wait = _seconds_in(low)
+                _COOL[model] = time.time() + (wait if wait < 3600 * 3 else 3600 * 3) + 0.5
+                continue
+            if any(w in low for w in ("not found", "decommission", "does not exist", "deprecated", "not have access",
+                                      "model_not_found", "invalid model")):
+                _DEAD.add(model)
+                continue
+            if "503" in low or "timeout" in low or "overloaded" in low:
+                _COOL[model] = time.time() + 15
+                continue
+            raise
+    raise RuntimeError(f"Groq did not accept the request: {str(last)[:200]}")
 
 def vision_text(image_bytes):
     """Read an image of a khata page, receipt, statement or balance sheet."""
-    return groq_vision(image_bytes, "Transcribe ALL text and numbers in this business record exactly as written, "
-                                    "line by line (tables as rows separated by ' | '). Do not summarise or guess.")
+    for side in (1300, 900, 650):
+        try:
+            return groq_vision(image_bytes, "Transcribe ALL text and numbers in this business record exactly as written, "
+                                            "line by line (tables as rows separated by ' | '). Do not summarise or guess.",
+                               1400, side=side)
+        except TooLarge:
+            continue
+    raise RuntimeError("The picture is too large for the free Groq limit even after shrinking")
 
 def pdf_page_count(data):
     if pymupdf:
@@ -806,7 +931,7 @@ def pdf_page_count(data):
             return len(doc)
     return len(PdfReader(io.BytesIO(data)).pages)
 
-def render_pdf_page(data, index, zoom=2.0):
+def render_pdf_page(data, index, zoom=1.6):
     """One PDF page as JPEG bytes. Uses PyMuPDF; otherwise the first picture stored on the page."""
     if pymupdf:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
@@ -818,17 +943,246 @@ def render_pdf_page(data, index, zoom=2.0):
     return images[0].data
 
 BOOK_SYSTEM = (
-    "You digitise scanned Pakistani cash books (Roznamcha / Khata). Each page has a table: Tafseel (particulars in "
-    "Urdu, Roman Urdu or English), Jama (cash inflow) and Naam (cash outflow). Urdu runs right to left: read each row "
-    "as one line and keep every amount in the column it is printed in. A day starts with 'Sabiqa baqaya' (opening "
-    "balance b/f), may continue across pages ('jari'), and ends with 'Baqaya badast' (closing balance c/f) and the "
-    "day total 'Mizaan'. Reply ONLY with JSON: {\"rows\":[{\"date\":\"YYYY-MM-DD\",\"particulars\":\"text as written\","
-    "\"english\":\"short English\",\"category\":one of " + ", ".join(BOOK_CATS) + ",\"jama\":number,\"naam\":number}]}. "
-    "If a row has no date repeat the date of the day it belongs to. Amounts are plain numbers, 0 when empty. "
-    "Ghar ka kharcha = Owner_Drawings; Committee ki qist = Committee_ROSCA; Sadqa = Charity; money collected from old "
-    "udhaar customers = Khata_Collection (not a sale). Never invent rows or amounts; if illegible use 0 and write "
-    "[illegible] in particulars.")
+    "You read a page of a Pakistani cash book (Roznamcha). Columns: particulars (Urdu, Roman Urdu or English), "
+    "Jama (inflow) and Naam (outflow). Output ONE line per row, no header, no JSON: date|code|jama|naam|text\n"
+    "date YYYY-MM-DD, leave empty when the same day as the line above. jama/naam = the amount printed in that column, 0 if empty. "
+    "text = particulars as written, at most 6 words. code is ONE letter: "
+    "O opening balance b/f (sabiqa baqaya); C closing balance c/f (baqaya badast); T day total (mizaan); "
+    "S cash sale; K money received from khata/udhaar customers; P goods or stock purchase or supplier payment; "
+    "D direct cost (labour, freight, production); E rent, salary, bills, other running cost; L selling cost (advertising, delivery, commission); "
+    "F bank mark-up or charges; X tax paid; N loan received; R loan instalment paid; A capital added by owner; "
+    "W owner or home expenses (ghar ka kharcha); H sadqa, zakat, charity; M committee (ROSCA); B bank deposit or withdrawal; "
+    "Q machinery, vehicle, furniture or shop bought; Z asset sold; I other income; G advance or security deposit; U unsure. "
+    "Never invent rows or amounts. If a figure is unreadable use 0.")
 
+def parse_book_lines(raw, last_date, year):
+    """date|code|jama|naam|text lines (or, if the model sent JSON, its rows) -> row dicts."""
+    rows, current = [], last_date
+    if raw.lstrip().startswith(("{", "[", "```")) and "|" not in raw.split("\n", 1)[0]:
+        for r in parse_row_dicts(raw):
+            day = parse_iso(r.get("date"), year) or current
+            current = day
+            text = f"{r.get('particulars', '')} {r.get('english', '')}".strip()
+            cat = r.get("category") if r.get("category") in BOOK_CATS else book_category(text)
+            rows.append({"date": day, "particulars": text[:80], "english": "", "category": cat,
+                         "jama": to_number(r.get("jama")), "naam": to_number(r.get("naam"))})
+        return rows
+    for line in raw.splitlines():
+        parts = [p.strip() for p in line.strip().strip("`").split("|")]
+        if len(parts) < 4 or not re.fullmatch(r"[A-Za-z]", parts[1] or "x"):
+            continue
+        day = parse_iso(parts[0], year) or current
+        current = day
+        text = "|".join(parts[4:]).strip()[:80]
+        cat = CODES.get(parts[1].upper(), "Uncategorised")
+        rule = book_category(text)
+        if cat in ("Uncategorised", "Operating_Expense") and rule not in ("Uncategorised", "Operating_Expense", "Cash_Sales"):
+            cat = rule
+        if rule in BALANCE_CATS and cat not in BALANCE_CATS:
+            cat = rule
+        rows.append({"date": day, "particulars": text, "english": "", "category": cat,
+                     "jama": to_number(parts[2]), "naam": to_number(parts[3])})
+    if not rows:
+        raise ValueError("no table rows in the reply")
+    return rows
+
+def parse_row_dicts(raw):
+    """Rows from a JSON reply: fenced JSON, a bare list, other key names, or a cut-off reply."""
+    try:
+        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        if isinstance(data, dict):
+            for key in ("rows", "entries", "transactions", "data"):
+                if isinstance(data.get(key), list):
+                    return [r for r in data[key] if isinstance(r, dict)]
+    except ValueError:
+        pass
+    try:
+        data = json.loads(raw[raw.index("["):raw.rindex("]") + 1])
+        return [r for r in data if isinstance(r, dict)]
+    except ValueError:
+        pass
+    found = []  # salvage every complete {...} row from a truncated reply
+    for m in re.finditer(r"\{[^{}]*\}", raw):
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict) and ("jama" in obj or "naam" in obj):
+                found.append(obj)
+        except ValueError:
+            continue
+    if not found:
+        raise ValueError("no table rows in the reply")
+    return found
+
+DETAIL = {"Fast (smaller picture, fewest tokens)": 900, "Normal": 1100, "Detailed (small handwriting)": 1500}
+
+def read_book_image(image_bytes, last_date, kind, year, side=1100, wait_cb=None, tries=3):
+    """One page picture -> list of row dicts. Shrinks the picture if Groq says it is too large."""
+    unit = {"daily": "day", "weekly": "week", "monthly": "month", "quarterly": "quarter"}.get(kind, "day")
+    prompt = (f"Each date in this book is a {unit}. The year is {year} unless the page shows another. Last date seen on the "
+              f"previous page: {last_date or 'unknown'}. Read every row.")
+    last_error, shrink = None, 0
+    for _ in range(tries + 3):
+        try:
+            raw = groq_vision(image_bytes, prompt, 1400, BOOK_SYSTEM, wait_cb, side)
+            return parse_book_lines(raw, last_date, year), raw
+        except TooLarge as e:
+            shrink += 1
+            if side <= 520 or shrink > 3:
+                raise RuntimeError("One page is too large for the Groq per-minute limit even when shrunk. Use a smaller "
+                                   "scan, a key with higher limits, or upload the cash book as Excel.")
+            side = max(int(side * max(math.sqrt(e.limit * 0.5 / max(e.requested, 1)), 0.55)), 520)
+            DETAIL_NOW[0] = min(DETAIL_NOW[0], side)  # later pages start at the size that worked
+        except ValueError as e:
+            last_error = e
+    raise ValueError(f"page could not be read as a table ({type(last_error).__name__})")
+
+def debug_page(data, ext, kind, year, side=1100):
+    """What the AI sees and says for the first page: picture, raw reply, parsed rows."""
+    image = render_pdf_page(data, 0) if ext == "pdf" else data
+    unit = {"daily": "day", "weekly": "week", "monthly": "month", "quarterly": "quarter"}.get(kind, "day")
+    for _ in range(3):
+        try:
+            raw = groq_vision(image, f"Each date in this book is a {unit}. The year is {year}. Read every row.", 1400,
+                              BOOK_SYSTEM, None, side)
+            break
+        except TooLarge as e:
+            side = max(int(side * max(math.sqrt(e.limit * 0.5 / max(e.requested, 1)), 0.55)), 520)
+    else:
+        raise RuntimeError("picture too large for the per-minute limit")
+    try:
+        rows = parse_book_lines(raw, None, year)
+    except ValueError:
+        rows = []
+    return prep_image(image, side), raw, rows
+
+# ---- pages that already contain text (typed or exported PDFs): no AI tokens needed ----
+_NUM = re.compile(r"^\(?-?[\d٠-٩۰-۹][\d٠-٩۰-۹,٬]*(?:\.\d+)?\)?$")
+_JAMA = {"jama", "credit", "receipts", "receipt", "جمع", "cr", "inflow", "received"}
+_NAAM = {"naam", "debit", "payments", "payment", "نام", "dr", "outflow", "paid"}
+_INFLOW = {"Opening_Balance", "Cash_Sales", "Khata_Collection", "Capital_Introduced", "Loan_Received", "Other_Income", "Asset_Sale"}
+
+def parse_words_page(page, last_date, year):
+    """Rows from a text PDF page using word positions: amounts are assigned to the Jama or Naam column by where they sit."""
+    words = page.get_text("words")
+    if not words:
+        return []
+    width = page.rect.width
+    lines = {}
+    for x0, y0, x1, y1, w, *_ in words:
+        lines.setdefault(round((y0 + y1) / 8), []).append((x0, x1, w))
+    ordered = [sorted(v) for _, v in sorted(lines.items())]
+    jama_x = naam_x = None
+    for ln in ordered[:25]:
+        for x0, x1, w in ln:
+            lw = w.lower().strip(":/.()")
+            if lw in _JAMA and jama_x is None:
+                jama_x = (x0 + x1) / 2
+            if lw in _NAAM and naam_x is None:
+                naam_x = (x0 + x1) / 2
+    parsed = []
+    for ln in ordered:
+        text, nums, day = [], [], None
+        for x0, x1, w in ln:
+            d = parse_iso(w, year) if re.search(r"\d", w) else None
+            if d and not _NUM.match(w.replace("/", "").replace("-", "")) or (d and re.search(r"[/\-.]", w)):
+                day = d
+            elif _NUM.match(w) and x0 > width * 0.05:
+                nums.append(((x0 + x1) / 2, to_number(w)))
+            else:
+                text.append(w)
+        parsed.append((day, " ".join(text), nums))
+    xs = sorted(cx for _, _, nums in parsed for cx, _ in nums)
+    split = None
+    if jama_x is not None and naam_x is not None:
+        split = (jama_x + naam_x) / 2
+    elif len(xs) > 3:
+        gaps = [(b - a, (a + b) / 2) for a, b in zip(xs, xs[1:])]
+        gap, mid = max(gaps)
+        split = mid if gap > width * 0.10 else None
+    left_is_jama = jama_x < naam_x if (jama_x is not None and naam_x is not None) else None
+    if left_is_jama is None and split is not None:  # decide by which side the obvious receipts sit
+        votes = 0
+        for _, text, nums in parsed:
+            cat = book_category(text)
+            for cx, _ in nums:
+                if cat in _INFLOW:
+                    votes += 1 if cx <= split else -1
+                elif cat != "Uncategorised":
+                    votes += -1 if cx <= split else 1
+        left_is_jama = votes >= 0
+    rows, current = [], last_date
+    for day, text, nums in parsed:
+        if day:
+            current = day
+        if not nums:
+            continue
+        cat = book_category(text)
+        jama = naam = 0.0
+        for cx, val in nums:
+            if split is None:
+                if len(nums) == 1:
+                    is_jama = cat in _INFLOW
+                else:
+                    is_jama = (cx, val) == nums[0]
+            else:
+                is_jama = (cx <= split) == left_is_jama
+            if is_jama:
+                jama += val
+            else:
+                naam += val
+        rows.append({"date": current, "particulars": text[:80], "english": "", "category": cat, "jama": jama, "naam": naam})
+    return rows
+
+def parse_text_roznamcha(text, last_date):
+    """Fallback for text pages without positions."""
+    rows, current = [], last_date
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m_date = re.search(r"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})", line)
+        if m_date:
+            d = parse_iso(m_date.group(1))
+            if d:
+                current = d
+        if re.search(r"(?i)^(tafseel|particulars|date|page\s+\d+|roznamcha)", line):
+            continue
+        nums = [to_number(x) for x in re.findall(r"(?:Rs\.?\s*)?\(?[\d,]+(?:\.\d+)?\)?", line) if re.search(r"\d", x)]
+        nums = [n for n in nums if n > 0 and n not in (2024, 2025, 2026, 2027)]
+        if not nums:
+            continue
+        cat = book_category(line)
+        if len(nums) >= 2:
+            jama, naam = nums[0], nums[1]
+        else:
+            jama = nums[0] if cat in _INFLOW or cat == "Daily_Total" else 0.0
+            naam = 0.0 if jama > 0 else nums[0]
+        rows.append({"date": current, "particulars": line[:80], "english": "", "category": cat, "jama": jama, "naam": naam})
+    return rows
+
+def months_from_days(days):
+    """Length of a period in months; whole months snap to integers so annual accounts stay exact."""
+    m = days / 30.4375
+    return float(round(m)) if abs(m - round(m)) < 0.06 and m >= 0.9 else max(round(m, 3), 1 / 31)
+
+def period_name(days):
+    for limit, name in ((1, "Daily"), (8, "Weekly"), (16, "Fortnightly"), (32, "Monthly"), (100, "Quarterly"),
+                        (190, "Half-yearly"), (380, "Annual")):
+        if days <= limit:
+            return name
+    return f"{days} days"
+
+def period_label(rec):
+    """'Annual · 01 Jan 2026 – 31 Dec 2026 (12 months)' for the information bar."""
+    try:
+        e = dt.date.fromisoformat(rec["end"])
+        s = dt.date.fromisoformat(rec["start"]) if rec.get("start") else e - dt.timedelta(days=int(round(float(rec["months"]) * 30.4375)) - 1)
+    except (KeyError, ValueError, TypeError):
+        return ""
+    days = (e - s).days + 1
+    m = months_from_days(days)
+    ms = f"{m:g} month{'s' if m != 1 else ''}" if m >= 1 else f"{days} day{'s' if days != 1 else ''}"
+    return f"{period_name(days)} · {s:%d %b %Y} – {e:%d %b %Y} ({ms})"
 
 def sheet_book_rows(data, ext, year):
     """Cash book kept in Excel/CSV: find the date, particulars, jama and naam columns by their headings."""
@@ -863,16 +1217,16 @@ def sheet_book_rows(data, ext, year):
                 break
     return rows
 
-def aggregate_book(rows, d_from, d_to):
-    """Day-by-day Mizaan audit, then totals for the chosen period mapped to SME 360 fields."""
+def aggregate_book(rows, d_from, d_to, ref=None):
+    """Mizaan audit per day, then totals for the period mapped to EVERY SME 360 field. Nothing is dropped:
+    unclassified entries become other expense / other income and are listed for review."""
     f, t = d_from.isoformat(), d_to.isoformat()
     inside = [r for r in rows if r["date"] and f <= r["date"] <= t]
     skipped = len([r for r in rows if not r["date"]]), len([r for r in rows if r["date"] and not f <= r["date"] <= t])
     days = {}
     for r in inside:
         days.setdefault(r["date"], []).append(r)
-    prev_close, prev_day, flagged = None, None, []
-    first_open = last_close = None
+    prev_close, prev_day, flagged, first_open, last_close = None, None, [], None, None
     for day in sorted(days):
         g = days[day]
         bal = lambda c: sum(x["jama"] + x["naam"] for x in g if x["category"] == c)
@@ -893,32 +1247,53 @@ def aggregate_book(rows, d_from, d_to):
         if have_c:
             last_close, prev_close, prev_day = closing, closing, day
     s = lambda cat, col: sum(x[col] for x in inside if x["category"] == cat)
-    net = lambda cat: s(cat, "jama") - s(cat, "naam")
-    opex_rows = [x for x in inside if x["category"] == "Operating_Expense"]
-    finance = sum(x["naam"] - x["jama"] for x in opex_rows if re.search(FINANCE_WORDS, f"{x['particulars']} {x['english']}".lower()))
-    opex = sum(x["naam"] - x["jama"] for x in opex_rows) - finance
-    vals = {"cash_sales": max(net("Cash_Sales"), 0), "credit_sales": max(s("Khata_Collection", "jama"), 0),
-            "purchases": max(-net("Inventory_Purchase"), 0), "admin": max(opex, 0), "finance": max(finance, 0),
-            "drawings": max(-(net("Owner_Drawings") + net("Charity")), 0)}
-    ev = {"cash_sales": f"cash book: {len([x for x in inside if x['category'] == 'Cash_Sales'])} sale entries",
-          "credit_sales": "khata money collected (cash basis: counted as sales received)",
-          "purchases": f"cash book: {len([x for x in inside if x['category'] == 'Inventory_Purchase'])} purchase entries",
-          "admin": "all operating expenses in the book (split into direct, admin and selling if you wish)",
-          "finance": "bank mark-up and charges found in expenses",
-          "drawings": "ghar ka kharcha and charity (sadqa)"}
-    committee = -net("Committee_ROSCA")
-    if committee > 0:
-        vals["c_oca"], ev["c_oca"] = committee, "committee instalments paid (a receivable from the committee, not an expense)"
+    net_in = lambda *cats: sum(s(c, "jama") - s(c, "naam") for c in cats)   # + means cash came in
+    out_ = lambda *cats: -net_in(*cats)                                       # + means cash went out
+    count = lambda cat: len([x for x in inside if x["category"] == cat])
+    fin_rows = [x for x in inside if x["category"] == "Operating_Expense" and re.search(FINANCE_WORDS, x["particulars"].lower())]
+    finance_extra = sum(x["naam"] - x["jama"] for x in fin_rows)
+    unclassified = [x for x in inside if x["category"] == "Uncategorised"]
+    unc_out = sum(x["naam"] - x["jama"] for x in unclassified)
+    vals = {"cash_sales": max(net_in("Cash_Sales"), 0), "credit_sales": max(s("Khata_Collection", "jama"), 0),
+            "purchases": max(out_("Inventory_Purchase"), 0), "direct": max(out_("Direct_Expense"), 0),
+            "admin": max(out_("Operating_Expense") - finance_extra + max(unc_out, 0), 0),
+            "selling": max(out_("Selling_Expense"), 0), "finance": max(out_("Finance_Cost") + finance_extra, 0),
+            "tax_paid": max(out_("Tax_Paid"), 0), "loan_new": max(net_in("Loan_Received"), 0),
+            "loan_repaid": max(out_("Loan_Repaid"), 0), "capital": max(net_in("Capital_Introduced"), 0),
+            "drawings": max(out_("Owner_Drawings", "Charity"), 0),
+            "other_income": max(net_in("Other_Income") + max(-unc_out, 0), 0), "disp_proceeds": max(net_in("Asset_Sale"), 0)}
+    for x in inside:  # asset purchases go to the right asset class
+        if x["category"] == "Asset_Purchase":
+            k = f"add_{asset_kind(x['particulars'])}"
+            vals[k] = vals.get(k, 0) + x["naam"] - x["jama"]
+    stash = out_("Committee_ROSCA", "Advance_Deposit")  # deposits, advances and committee payments are receivables
+    if stash:
+        vals["c_oca"] = max((ref or {}).get("oca", 0) + stash, 0)
     if first_open is not None:
-        vals["cash"], ev["cash"] = max(first_open, 0), "opening balance on the first day of the period"
+        vals["cash"] = first_open
+    ev = {"cash_sales": f"{count('Cash_Sales')} sale entries", "credit_sales": "khata money collected (cash basis: counted as sales received)",
+          "purchases": f"{count('Inventory_Purchase')} purchase / supplier entries", "direct": "labour, freight and production costs",
+          "admin": "rent, salaries, bills and other running costs" + (" (includes unclassified entries)" if unc_out > 0 else ""),
+          "selling": "advertising, delivery, commission", "finance": "bank mark-up and charges", "tax_paid": "tax payments in the book",
+          "loan_new": "loans received", "loan_repaid": "loan instalments paid", "capital": "capital introduced by the owner",
+          "drawings": "ghar ka kharcha, personal withdrawals and charity", "other_income": "other income received",
+          "disp_proceeds": "sale of assets (enter cost sold in Fixed assets)", "c_oca": "deposits, advances and committee paid (receivable, not expense)",
+          "cash": "opening balance on the first day of the period"}
+    ev.update({k: "assets bought in the book" for k in vals if k.startswith("add_")})
     vals = {k: v for k, v in vals.items() if v}
-    ev = {k: ev[k] for k in vals}
-    audit = {"days": len(days), "rows": len(inside), "flagged": flagged, "skipped_no_date": skipped[0],
-             "outside": skipped[1], "first_open": first_open, "last_close": last_close,
-             "bank_net": net("Bank_Transfer"), "uncategorised": len([x for x in inside if x["category"] == "Uncategorised"])}
+    ev = {k: ev.get(k, "") for k in vals}
+    full = {"months": months_from_days((d_to - d_from).days + 1), "end": t, "start": f, **(ref or {}), **vals}
+    app_cash = compute(full)["cash"] if vals else 0.0
+    bank_net = net_in("Bank_Transfer")
+    audit = {"days": len(days), "rows": len(inside), "flagged": flagged, "skipped_no_date": skipped[0], "outside": skipped[1],
+             "first_open": first_open, "last_close": last_close, "bank_net": bank_net,
+             "uncategorised": len(unclassified), "unclassified_total": sum(x["jama"] + x["naam"] for x in unclassified),
+             "unclassified_rows": [(x["date"], x["particulars"], x["jama"], x["naam"]) for x in unclassified[:40]],
+             "app_cash": app_cash, "book_adjusted": (last_close - bank_net) if last_close is not None else None,
+             "categories": {c: count(c) for c in BOOK_CATS if count(c)}}
     return vals, ev, audit
 
-HELPER_KEYS = ("sales_total", "cogs", "opex_total", "fixed_cost", "fixed_accdep")
+HELPER_KEYS = ("sales_total", "cogs", "opex_total", "fixed_cost", "fixed_accdep", "other_expense", "charity", "advance_paid")
 
 def postprocess_values(vals, ev):
     """Turn totals found in annual statements into the fields the app needs."""
@@ -933,6 +1308,15 @@ def postprocess_values(vals, ev):
     if v.get("fixed_cost") and not any(v.get(f"cost_{k}") for k in ASSETS):
         v["cost_plant"], v["accdep_plant"] = v["fixed_cost"], v.get("fixed_accdep", 0)
         e["cost_plant"] = e["accdep_plant"] = "fixed assets in the file, shown under plant and machinery: please split"
+    if v.get("other_expense"):
+        v["admin"] = v.get("admin", 0) + v["other_expense"]
+        e["admin"] = (e.get("admin", "") + " + other / miscellaneous expenses").strip(" +")
+    if v.get("charity"):
+        v["drawings"] = v.get("drawings", 0) + v["charity"]
+        e["drawings"] = (e.get("drawings", "") + " + zakat / charity").strip(" +")
+    if v.get("advance_paid"):
+        v["c_oca"] = v.get("c_oca", v.get("oca", 0)) + v["advance_paid"]
+        e["c_oca"] = (e.get("c_oca", "") + " + advances / deposits / committee paid").strip(" +")
     for k in HELPER_KEYS:
         v.pop(k, None)
     return v, {k: e[k] for k in e if k in v}
@@ -1021,42 +1405,33 @@ def save_all_periods(db, cid, periods, co):
 def integrity_flags(rec):
     return [label for label, status, _ in integrity(rec) if status == "fail"]
 
-def parse_text_roznamcha(text, last_date):
-    """Parse selectable text from a digital Roznamcha PDF without using vision API tokens."""
-    rows, current = [], last_date
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m_date = re.search(r"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})", line)
-        if m_date:
-            d = parse_iso(m_date.group(1))
-            if d:
-                current = d
-        if re.search(r"(?i)^(tafseel|particulars|date|page\s+\d+|roznamcha|al-madina)", line):
-            continue
-        nums = [to_number(x) for x in re.findall(r"(?:Rs\.?\s*)?\(?[\d,]+(?:\.\d+)?\)?", line) if re.search(r"\d", x)]
-        nums = [n for n in nums if n > 0 and n not in (2024, 2025, 2026)]
-        if not nums:
-            continue
-        cat = book_category(line)
-        if len(nums) >= 2:
-            jama, naam = nums[0], nums[1]
-        else:
-            inflow_cats = ("Opening_Balance", "Cash_Sales", "Khata_Collection", "Daily_Total")
-            jama = nums[0] if cat in inflow_cats else 0.0
-            naam = 0.0 if jama > 0 else nums[0]
-        rows.append({"date": current, "particulars": line[:120], "english": line[:120],
-                     "category": cat, "jama": jama, "naam": naam})
-    return rows
+def pdf_text_rows(doc, index, last_date, year):
+    """Rows from a page that already has a text layer (typed or exported PDF): zero AI tokens. None if the page is a scan."""
+    if doc is None:
+        return None
+    page = doc[index]
+    text = page.get_text()
+    if len(text.strip()) < 40:
+        return None
+    try:
+        rows = parse_words_page(page, last_date, year) or parse_text_roznamcha(text, last_date)
+    except Exception:
+        rows = []
+    return rows or None
 
-def run_book(cid, files, kind, d_from, d_to, batch, resume):
-    """Read cash-book files (text PDFs instantly; scanned PDFs/photos via vision in batches)."""
+def run_book(cid, files, kind, d_from, d_to, budget, resume, ui=None):
+    """Read cash-book files. Text PDFs, Excel and CSV are read locally (instant, no AI). Scanned pages and photos go to Groq
+    within the free per-minute token limit. Work stops after `budget` seconds and resumes where it left off."""
     state = st.session_state.get(f"rz_{cid}") if resume else None
     if not state:
-        state = {"rows": [], "done": {}, "files": []}
-    year, msgs, names, pages_left = d_from.year, [], [], batch
-    other = []
+        state = {"rows": [], "done": {}, "files": [], "mode": {}, "t0": time.time(), "ai_pages": 0, "ai_secs": 0.0}
+    year, msgs, names, other = d_from.year, [], [], []
+    t0 = time.time()
+
+    def wait_cb(left, note):
+        if ui is not None:
+            ui.info(f"⏳ {note}: continuing in {int(left) + 1} s. Your file is safe; reading resumes by itself.")
+
     for f in files:
         ext = f.name.lower().rsplit(".", 1)[-1]
         data = f.getvalue()
@@ -1067,59 +1442,71 @@ def run_book(cid, files, kind, d_from, d_to, batch, resume):
             if ext == "pdf":
                 total = pdf_page_count(data)
                 done = state["done"].get(f.name, 0)
-                reader = PdfReader(io.BytesIO(data))
-                sample_text = "".join((reader.pages[i].extract_text() or "") for i in range(min(3, total))).strip()
-                is_text_pdf = len(sample_text) >= 80
-                limit = total if is_text_pdf else min(done + pages_left, total)
-                bar = st.progress(0.0, text=f"{f.name}: reading pages {done + 1}-{limit} of {total}")
+                doc = pymupdf.open(stream=data, filetype="pdf") if pymupdf else None
                 last_date = state["rows"][-1]["date"] if state["rows"] else None
-                while done < limit:
-                    if is_text_pdf:
-                        rows = parse_text_roznamcha(reader.pages[done].extract_text() or "", last_date)
+                bar = st.progress(min(done / max(total, 1), 1.0), text=f"{f.name}: page {done} of {total}")
+                modes = state["mode"].setdefault(f.name, {"text": 0, "ai": 0})
+                while done < total and (time.time() - t0 < budget):
+                    rows = pdf_text_rows(doc, done, last_date, year)
+                    if rows is not None:
+                        modes["text"] += 1
                     else:
+                        started = time.time()
                         try:
-                            rows = read_book_image(render_pdf_page(data, done, zoom=1.2), last_date, kind, year)
+                            rows, _ = read_book_image(render_pdf_page(data, done), last_date, kind, year, DETAIL_NOW[0], wait_cb)
+                            modes["ai"] += 1
+                            state["ai_pages"] += 1
+                            state["ai_secs"] += time.time() - started
                         except Exception as e:
-                            msgs.append(f"{f.name} page {done + 1}: {str(e)[:150]}")
+                            text = str(e)
+                            if "daily limit" in text.lower() or "No Groq vision model" in text or "GROQ_API_KEY" in text:
+                                raise
+                            msgs.append(f"{f.name} page {done + 1}: {text[:150]}")
                             rows = []
-                        pages_left -= 1
                     for r in rows:
                         r["page"] = done + 1
                     state["rows"] += rows
                     last_date = rows[-1]["date"] if rows and rows[-1]["date"] else last_date
                     done += 1
                     state["done"][f.name] = done
-                    if done % 5 == 0 or done == limit:
-                        bar.progress(min(done / total, 1.0), text=f"{f.name}: page {done} of {total}")
+                    bar.progress(min(done / max(total, 1), 1.0), text=f"{f.name}: page {done} of {total}")
                 state["files"] = [x for x in state["files"] if x[0] != f.name] + [(f.name, total)]
                 names.append(f.name)
             elif ext in ("jpg", "jpeg", "png", "webp", "bmp", "gif"):
-                if state["done"].get(f.name):
-                    names.append(f.name)
-                    continue
-                rows = read_book_image(data, None, kind, year)
-                state["rows"] += rows
-                state["done"][f.name] = 1
-                state["files"].append((f.name, 1))
-                names.append(f.name)
-            elif ext in ("xlsx", "xlsm", "csv", "tsv"):
-                if state["done"].get(f.name):
-                    names.append(f.name)
-                    continue
-                rows = sheet_book_rows(data, ext, year)
-                if rows:
+                if not state["done"].get(f.name):
+                    rows, _ = read_book_image(data, None, kind, year, DETAIL_NOW[0], wait_cb)
                     state["rows"] += rows
                     state["done"][f.name] = 1
                     state["files"].append((f.name, 1))
-                    names.append(f.name)
+                names.append(f.name)
+            elif ext in ("xlsx", "xlsm", "csv", "tsv"):
+                if not state["done"].get(f.name):
+                    rows = sheet_book_rows(data, ext, year)
+                    if rows:
+                        state["rows"] += rows
+                        state["done"][f.name] = 1
+                        state["files"].append((f.name, 1))
+                        names.append(f.name)
+                    else:
+                        other.append(f)
                 else:
-                    other.append(f)
+                    names.append(f.name)
             else:
                 other.append(f)
         except Exception as e:
-            msgs.append(f"{f.name}: could not be read ({type(e).__name__}: {str(e)[:150]})")
+            msgs.append(f"{f.name}: could not be read ({type(e).__name__}: {str(e)[:180]})")
+            if "daily limit" in str(e).lower() or "No Groq vision model" in str(e):
+                st.session_state[f"auto_{cid}"] = False
     st.session_state[f"rz_{cid}"] = state
     vals, ev, audit = aggregate_book(state["rows"], d_from, d_to) if state["rows"] else ({}, {}, None)
+    dated = sorted(r["date"] for r in state["rows"] if r["date"])
+    pending = [(n, t, state["done"].get(n, 0)) for n, t in state["files"] if state["done"].get(n, 0) < t]
+    if state["rows"] and audit and audit["rows"] == 0 and not pending:
+        msgs.append(f"{len(state['rows'])} entries were read but none fall inside {d_from:%d/%m/%Y} to {d_to:%d/%m/%Y}. "
+                    + (f"The dates found run from {dated[0]} to {dated[-1]}: change Period from / to, or the AI may have read the year wrongly."
+                       if dated else "No readable dates were found on the pages."))
+    elif not state["rows"] and not other and files and not pending and not msgs:
+        msgs.append("The pages were read but no table rows came back. Use the test box below to see what the AI sees.")
     if other:
         v2, e2, m2, n2 = extract_from_files(other)
         for k, v in v2.items():
@@ -1127,9 +1514,11 @@ def run_book(cid, files, kind, d_from, d_to, batch, resume):
             ev.setdefault(k, e2.get(k, ""))
         msgs += m2
         names += n2
-    pending = [(n, t, state["done"].get(n, 0)) for n, t in state["files"] if state["done"].get(n, 0) < t]
     return vals, ev, msgs, names, audit, pending
 
+DETAIL_NOW = [1100]  # picture size for the current run (set from the Reading detail box)
+
+def figures_text(r, x):
     """Compact, anonymous summary sent to the AI (no names or tax numbers)."""
     keys = ["sales", "gross", "ebitda", "profit", "cash", "ar", "inv", "ap", "stb", "ltl", "equity", "cfo"]
     return json.dumps({
@@ -1397,6 +1786,28 @@ def apply_theme(dark):
         text-align:center; border-radius:24px; box-shadow:0 10px 26px rgba(0,0,0,.25)}}
     .chip {{display:inline-block; padding:3px 12px; border-radius:20px; font-size:.8rem; font-weight:600; color:#fff; margin:2px 4px 2px 0}}
     .note {{border-left:5px solid #7C3AED; background:{card}; border-radius:10px; padding:10px 16px; margin:8px 0}}
+    .periodbar {{border-radius:14px; padding:10px 16px; margin:6px 0 12px; background:linear-gradient(90deg,#DBEAFE,#EDE9FE);
+        border:1px solid #93C5FD; color:#14213D; font-size:.95rem}}
+    .periodbar.data {{background:linear-gradient(90deg,#DCFCE7,#CFFAFE); border-color:#6EE7B7}}
+    .stApp .periodbar b {{color:#0B3D91}}
+    .pchip {{display:inline-block; padding:2px 12px; border-radius:8px; font-weight:700; color:#fff; background:#7C3AED; margin-right:6px}}
+    .periodbar.data .pchip {{background:#059669}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] {{gap:8px; width:100%}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div {{width:100%}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] label[data-testid="stRadioOption"] {{display:flex; width:100%; box-sizing:border-box; border-radius:10px; padding:13px 14px;
+        margin:0; border:2px solid transparent; box-shadow:0 3px 8px rgba(0,0,0,.18); cursor:pointer; transition:transform .1s}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] label[data-testid="stRadioOption"]:hover {{transform:translateX(3px); filter:brightness(1.1)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] label[data-testid="stRadioOption"] > div > div:first-child {{display:none}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] label[data-testid="stRadioOption"] p {{color:#fff !important; font-size:1.05rem; font-weight:700; margin:0}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] label[data-testid="stRadioOption"][data-selected="true"] {{border-color:#fff; outline:3px solid #F59E0B; transform:translateX(6px)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+1) label {{background:linear-gradient(90deg,#2563EB,#1D4ED8)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+2) label {{background:linear-gradient(90deg,#7C3AED,#6D28D9)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+3) label {{background:linear-gradient(90deg,#059669,#047857)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+4) label {{background:linear-gradient(90deg,#D97706,#B45309)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+5) label {{background:linear-gradient(90deg,#DB2777,#BE185D)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+6) label {{background:linear-gradient(90deg,#0891B2,#0E7490)}}
+    [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n) label {{background:linear-gradient(90deg,#DC2626,#B91C1C)}}
+    [data-testid="stSidebar"] {{min-width:300px}}
     .tbl {{overflow-x:auto; margin-bottom:18px}}
     .tbl table {{width:100%; border-collapse:collapse; background:{card}; color:{text}; font-size:.9rem}}
     .tbl th {{background:#0B3D91; color:#fff; padding:8px 12px; text-align:right}}
@@ -1410,6 +1821,9 @@ def hero(text, sub=""):
     icon, _, title = text.partition(" ")
     biz = st.session_state.get("_biz")
     tag = f'<span class="chip" style="background:rgba(255,255,255,.22)">🏢 {escape(biz)}</span>' if biz else ""
+    per = st.session_state.get("_period")
+    if per:
+        tag += f'<span class="chip" style="background:rgba(255,255,255,.22)">🗓 {escape(per)}</span>'
     st.markdown(f'<div class="banner"><div><span class="bicon">{escape(icon)}</span></div><div>{tag}<h2>{escape(title)}</h2>'
                 f'<p>{escape(sub)}</p></div><img src="data:image/png;base64,{LOGO_B64}" alt="SME 360"></div>',
                 unsafe_allow_html=True)
@@ -1437,8 +1851,10 @@ def chart(fig, title, height=380):
                       template="plotly_dark" if dark else "plotly_white", paper_bgcolor="rgba(0,0,0,0)",
                       plot_bgcolor="rgba(0,0,0,0)", font_color="#E8EEF9" if dark else "#14213D",
                       legend=dict(orientation="h"))
-    if any(len(getattr(t, "x", None) or []) and isinstance(t.x[0], str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", t.x[0])
-           for t in fig.data):
+    def _date_like(t):
+        x = getattr(t, "x", None)
+        return x is not None and len(x) > 0 and isinstance(x[0], str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", x[0]))
+    if any(_date_like(t) for t in fig.data):
         fig.update_xaxes(type="category")  # period labels, not a time axis
     st.plotly_chart(fig, width="stretch", theme=None)
 
@@ -1627,6 +2043,8 @@ def show_integrity(d):
         for label, status, detail in integrity(d):
             st.markdown(f"{icons[status]} **{label}**: {detail}")
 
+QUICK_MONTHS = {"Month": 1, "Quarter": 3, "Half-year": 6, "Year": 12}
+
 def page_entry(db, cid, co, can_edit):
     hero("📝 Data entry", 'Type, paste or upload your records. SME 360 does the accounting.')
     if not can_edit:
@@ -1641,24 +2059,56 @@ def page_entry(db, cid, co, can_edit):
     if editing:
         e0 = dt.date.fromisoformat(choice)
         s0 = dt.date.fromisoformat(periods[choice]["start"]) if periods[choice].get("start") else \
-            shift_months(e0, -periods[choice]["months"]) + dt.timedelta(days=1)
+            shift_months(e0, -int(round(periods[choice]["months"]))) + dt.timedelta(days=1)
     elif periods:
         s0 = dt.date.fromisoformat(max(periods)) + dt.timedelta(days=1)
         e0 = shift_months(s0, 12) - dt.timedelta(days=1)
     else:
         s0, e0 = dt.date(dt.date.today().year, 1, 1), dt.date(dt.date.today().year, 12, 31)
-    c1, c2, c3 = st.columns([1.4, 1, 1])
-    kind_label = c1.selectbox("The records I will upload are", list(KINDS), key=f"kind_{cid}",
+    kind_label = st.selectbox("The records I will upload are", list(KINDS), key=f"kind_{cid}",
                               help="Tell SME 360 how detailed your file is, so it reads and totals it the right way.")
     kind = KINDS[kind_label]
-    d_from = c2.date_input("Period from", s0, key=f"from_{cid}_{choice}", format="DD/MM/YYYY")
-    d_to = c3.date_input("Period to", e0, key=f"to_{cid}_{choice}", format="DD/MM/YYYY")
+    fk, tk = f"from_{cid}_{choice}", f"to_{cid}_{choice}"
+
+    def quick_period():
+        """Set 'Period to' from 'Period from' when a standard length is picked."""
+        pick = st.session_state.get(f"qp_{cid}_{choice}")
+        start_ = st.session_state.get(fk, s0)
+        if pick == "Day":
+            st.session_state[tk] = start_
+        elif pick == "Week":
+            st.session_state[tk] = start_ + dt.timedelta(days=6)
+        elif pick in QUICK_MONTHS:
+            st.session_state[tk] = shift_months(start_, QUICK_MONTHS[pick]) - dt.timedelta(days=1)
+
+    st.markdown("##### 🗓 Period of the financial statements you want")
+    c1, c2, c3 = st.columns([1.2, 1, 1])
+    c1.selectbox("Standard length", ["Custom", "Day", "Week", "Month", "Quarter", "Half-year", "Year"],
+                 key=f"qp_{cid}_{choice}", on_change=quick_period,
+                 help="Pick a length and 'Period to' is filled for you, or choose any dates yourself.")
+    d_from = c2.date_input("Statements from", s0, key=fk, format="DD/MM/YYYY")
+    d_to = c3.date_input("Statements to", e0, key=tk, format="DD/MM/YYYY")
     if d_to < d_from:
-        st.error("'Period to' must be after 'Period from'.")
+        st.error("'Statements to' must be after 'Statements from'.")
         return
-    end, months = d_to, months_between(d_from, d_to)
-    st.caption(f"Period: {d_from:%d %b %Y} to {d_to:%d %b %Y} = about {months} month(s). Entries outside these dates "
-               "are ignored when reading a cash book.")
+    end, days = d_to, (d_to - d_from).days + 1
+    months = months_from_days(days)
+    st.markdown(f'<div class="periodbar"><span class="pchip">{period_name(days)}</span> '
+                f'<b>{d_from:%d %b %Y} – {d_to:%d %b %Y}</b> &nbsp;·&nbsp; {days} day(s) &nbsp;·&nbsp; '
+                f'{months:g} month(s). Statements, ratios and forecasts are labelled with this period. '
+                f'Entries outside these dates are left out.</div>', unsafe_allow_html=True)
+    rz0 = st.session_state.get(f"rz_{cid}")
+    seen = sorted(r["date"] for r in rz0["rows"] if r["date"]) if rz0 else []
+    if seen:
+        a0, a1 = dt.date.fromisoformat(seen[0]), dt.date.fromisoformat(seen[-1])
+        cover = "covers the statements period" if a0 <= d_from and a1 >= d_to else "does NOT cover the whole statements period"
+        st.markdown(f'<div class="periodbar data"><span class="pchip">Data in your file</span> <b>{a0:%d %b %Y} – {a1:%d %b %Y}</b>'
+                    f' &nbsp;·&nbsp; {(a1 - a0).days + 1} day(s) &nbsp;·&nbsp; {len(set(seen))} dated day(s) &nbsp;·&nbsp; this {cover}.</div>',
+                    unsafe_allow_html=True)
+        if a0 > d_to or a1 < d_from:
+            if st.button(f"↔️ Set statements period to the data dates ({a0:%d/%m/%Y} – {a1:%d/%m/%Y})", key=f"fit_{cid}"):
+                st.session_state[fk], st.session_state[tk] = a0, a1
+                st.rerun()
 
     earlier = [k for k in periods if k < end.isoformat()]
     if editing:
@@ -1682,20 +2132,47 @@ def page_entry(db, cid, co, can_edit):
                                  type=UPLOAD_TYPES, accept_multiple_files=True, key=f"entry_up_{cid}_{n}")
         text = st.text_area("Or type or paste entries", key=f"khata_{cid}",
                             placeholder="Shuru ka maal 1 lakh\nShuru ka cash 50,000\nNaqad bikri 4.5 lakh\nUdhaar sale Rs 2,80,000")
-        batch = 20
+        auto = True
         if kind in BOOK_KINDS:
-            batch = int(st.number_input("Pages to read per click (a long cash book is read in batches)", 5, 60, 20,
-                                        key=f"batch_{cid}", help="Free Groq limits make very long books slow. Press Continue to read more."))
+            r1, r2 = st.columns(2)
+            DETAIL_NOW[0] = DETAIL[r1.selectbox("Reading detail for scanned pages", list(DETAIL), index=1, key=f"detail_{cid}",
+                                                 help="Smaller pictures use fewer Groq tokens. Use Detailed for tiny handwriting.")]
+            auto = r2.checkbox("Keep reading automatically until all pages are done", True, key=f"auto_on_{cid}",
+                               help="Free Groq allows about 6,000 tokens a minute, so a scanned book is read a few pages a minute. "
+                                    "Typed PDFs and Excel files are read instantly.")
+            st.caption("Typed or exported PDFs and Excel/CSV cash books are read on this server with no AI limit. "
+                       "Scanned pages and photos go to Groq and are paced to its free per-minute limit.")
         c1, c2, c3 = st.columns(3)
         read = c1.button("🔍 Read files and fill the form", type="primary", width="stretch", key=f"kb_{cid}")
-        cont = c2.button("▶️ Continue reading next pages", width="stretch", key=f"kn_{cid}", disabled=not pending)
+        running = st.session_state.get(f"auto_{cid}", False)
+        if running:
+            if c2.button("⏹ Stop reading (keep what is read)", width="stretch", key=f"ks_{cid}"):
+                st.session_state[f"auto_{cid}"] = False
+                st.rerun()
+            cont = True
+        else:
+            cont = c2.button("▶️ Continue reading next pages", width="stretch", key=f"kn_{cid}", disabled=not pending)
         if c3.button("🧹 Clear all files and results", width="stretch", key=f"kc_{cid}"):
-            for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}", f"rz_{cid}", f"aud_{cid}", f"per_{cid}", f"pick_{cid}"):
+            for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}", f"rz_{cid}", f"aud_{cid}", f"per_{cid}", f"pick_{cid}", f"auto_{cid}"):
                 st.session_state.pop(key, None)
             st.session_state[f"upn_{cid}"] = n + 1
             st.session_state.pop(f"khata_{cid}", None)
             st.session_state.version = st.session_state.get("version", 0) + 1
             st.rerun()
+        probe = [f for f in (files or []) if f.name.lower().rsplit(".", 1)[-1] in ("pdf", "jpg", "jpeg", "png", "webp", "bmp", "gif")]
+        if probe and st.button("🩺 Test: show what the AI sees on page 1", width="stretch", key=f"dbg_{cid}"):
+            f0 = probe[0]
+            try:
+                with st.spinner("Asking the AI to read page 1..."):
+                    image, raw, rows0 = debug_page(f0.getvalue(), f0.name.lower().rsplit(".", 1)[-1], kind if kind != "yearly" else "daily", d_from.year, DETAIL_NOW[0])
+                st.image(image, caption=f"Page 1 of {f0.name} as the AI receives it", width=420)
+                st.markdown(f"**AI found {len(rows0)} row(s) on page 1.**")
+                if rows0:
+                    show([["Date", "Particulars", "Category", "Jama", "Naam"]] + [[str(r.get("date", "")), str(r.get("particulars", ""))[:40],
+                          str(r.get("category", "")), f"{to_number(r.get('jama')):,.0f}", f"{to_number(r.get('naam')):,.0f}"] for r in rows0[:15]])
+                st.code(raw[:2500] or "(empty reply)")
+            except Exception as e:
+                st.error(f"The AI call failed: {type(e).__name__}: {str(e)[:300]}")
         if read or cont:
             if not files and not text.strip():
                 st.warning("Browse for a file or type some entries first.")
@@ -1703,7 +2180,9 @@ def page_entry(db, cid, co, can_edit):
                 try:
                     vals, ev, msgs, names, audit, periods_found = {}, {}, [], [], None, []
                     if kind in BOOK_KINDS:
-                        vals, ev, msgs, names, audit, _ = run_book(cid, files or [], kind, d_from, d_to, batch, cont)
+                        holder = st.empty()
+                        vals, ev, msgs, names, audit, left_ = run_book(cid, files or [], kind, d_from, d_to, 40, cont, holder)
+                        st.session_state[f"auto_{cid}"] = bool(left_) and auto and not any("daily" in m.lower() for m in msgs)
                     else:
                         with st.spinner("Reading your files..."):
                             for f in files or []:
@@ -1745,7 +2224,18 @@ def page_entry(db, cid, co, can_edit):
             if audit["skipped_no_date"] or audit["outside"]:
                 st.info(f"Ignored {audit['outside']} entries dated outside the period and {audit['skipped_no_date']} with no readable date.")
             if audit["uncategorised"]:
-                st.warning(f"{audit['uncategorised']} entries could not be classified. They are left out: please check them.")
+                with st.expander(f"❓ {audit['uncategorised']} entries could not be classified (Rs {audit['unclassified_total']:,.0f}). "
+                                 "They are INCLUDED as other expense / other income so nothing is lost: check them", expanded=True):
+                    show([["Date", "Particulars", "Jama (in)", "Naam (out)"]] + [[d, t[:50], f"{j:,.0f}", f"{n_:,.0f}"]
+                                                                                  for d, t, j, n_ in audit["unclassified_rows"]])
+            if audit.get("book_adjusted") is not None:
+                gap = audit["app_cash"] - audit["book_adjusted"]
+                if abs(gap) > 1:
+                    st.warning(f"Cash proof: cash worked out from the entries is Rs {audit['app_cash']:,.0f} but the book's own closing "
+                               f"balance (after bank movements) is Rs {audit['book_adjusted']:,.0f}: difference Rs {gap:,.0f}. "
+                               "Check opening balance, missing pages, or entries marked as bank transfers.")
+                else:
+                    st.success("Cash proof passed: cash worked out from the entries agrees with the book's closing balance.")
             if audit["flagged"]:
                 with st.expander(f"⚠️ {len(audit['flagged'])} day(s) where the Mizaan (daily balance) does not agree"):
                     st.markdown("\n".join(f"- {x}" for x in audit["flagged"][:60]))
@@ -1834,11 +2324,11 @@ def page_entry(db, cid, co, can_edit):
         if bad_amounts:
             st.error("These boxes are not numbers: " + ", ".join(bad_amounts) + ". Use digits and commas only.")
             return
-        record = {**values, "months": min(months, 36), "start": d_from.isoformat(), "end": end.isoformat(),
+        record = {**values, "months": months, "start": d_from.isoformat(), "end": end.isoformat(),
                   "sources": st.session_state.get(f"src_{cid}", [])}
         errors = [f"{k}: cannot be negative" for k, v in values.items() if v < 0 and k not in ("cash", "taxp")]
-        if months > 12:
-            errors.append("A period can be at most 12 months. Save each year separately.")
+        if days > 372:
+            errors.append("A period can be at most one year (372 days). Save each year separately.")
         if values["cash_sales"] + values["credit_sales"] <= 0:
             errors.append("Enter sales for the period.")
         for k, (label, *_) in ASSETS.items():
@@ -1860,10 +2350,13 @@ def page_entry(db, cid, co, can_edit):
                 saved.pop(choice, None)
             saved[record["end"]] = record
         db.update(change)
+        ledger_rows = [r for r in (st.session_state.get(f"rz_{cid}") or {}).get("rows", []) if r["date"]]
+        if ledger_rows:
+            store_ledger(db, cid, ledger_rows, d_from, d_to)
         for key in (f"ai_{cid}", f"ev_{cid}", f"msg_{cid}", f"src_{cid}", f"aud_{cid}", f"per_{cid}", f"pick_{cid}"):
             st.session_state.pop(key, None)
         r = compute(record)
-        st.success(f"Saved. Sales {compact(r['sales'])}, net profit {compact(r['profit'])}, cash {compact(r['cash'])}.")
+        st.success(f"Saved as a {period_name(days)} period ({d_from:%d %b %Y} – {d_to:%d %b %Y}). Sales {compact(r['sales'])}, net profit {compact(r['profit'])}, cash {compact(r['cash'])}.")
         show_integrity(record)
         for question in gap_check(record):
             st.warning(f"❓ {question}")
@@ -1872,12 +2365,28 @@ def page_entry(db, cid, co, can_edit):
         db.update(lambda d: d["companies"][cid]["periods"].pop(choice, None))
         st.rerun()
 
+def store_ledger(db, cid, rows, d_from, d_to):
+    """Keep the day-by-day entries so Period reports can cut them into weeks, months, quarters, half-years and years."""
+    f, t = d_from.isoformat(), d_to.isoformat()
+    new = [[r["date"], CAT_CODE.get(r["category"], "U"), round(r["jama"], 2), round(r["naam"], 2), r["particulars"][:40]]
+           for r in rows if f <= r["date"] <= t]
+
+    def change(d):
+        c = d["companies"][cid]
+        keep = [x for x in c.get("ledger", []) if not f <= x[0] <= t]
+        c["ledger"] = sorted(keep + new, key=lambda x: x[0])[-40000:]
+    db.update(change)
+
+def ledger_rows(co):
+    return [{"date": x[0], "category": CODES.get(x[1], "Uncategorised"), "jama": float(x[2]), "naam": float(x[3]),
+             "particulars": x[4], "english": ""} for x in co.get("ledger", [])]
+
 def load_records(co):
     records = [co["periods"][k] for k in sorted(co["periods"])]
     return records, [compute(d) for d in records], [d["end"] for d in records]
 
 def headers(results, labels):
-    return [f"{e} ({r['months']}m)" for r, e in zip(results, labels)]
+    return [f"{e} ({period_name(r['days'])})" for r, e in zip(results, labels)]
 
 # ───────────────────────── 11A. ANALYSIS ENGINE (ratios, trends, vertical and horizontal) ─────────────────────────
 GROUP_INFO = {"Liquidity": ("💧", "Can the business pay its bills in the next 12 months?"),
@@ -2487,7 +2996,7 @@ def page_dashboard(db, co):
     r = results[i]
     x = assess_record(r, 15, 20, 25)
     rating = credit_rating(co, records[: i + 1], results[: i + 1], stored_view(db, co))
-    cards([(f"Sales ({r['months']} months)", rs(r["sales"])), ("Net profit", rs(r["profit"])),
+    cards([(f"Sales ({period_name(r['days'])})", rs(r["sales"])), ("Net profit", rs(r["profit"])),
            ("Cash and bank", rs(r["cash"])), ("Indicative bank limit", rs(x["recommended"])),
            ("Credit rating (indicative)", f"{rating['grade']} · {rating['score']:.0f}/100")])
     nm = div(r["profit"] * 100, r["sales"]) or 0
@@ -2565,6 +3074,215 @@ def page_statements(co):
         show_integrity(load_records(co)[0][-1])
     st.caption(NOTE)
 
+# ───────────────────────── 11C. PERIOD REPORTS (daily book -> weekly ... annual) ─────────────────────────
+BASES = {"Daily": 1, "Weekly": 7, "Monthly": 1, "Quarterly": 3, "Half-yearly": 6, "Annual": 12}
+
+def split_range(start, end, basis, fy_month=1):
+    """Cut [start, end] into sub-periods. Weeks start on 'start'; months/quarters/halves/years follow the fiscal year."""
+    out, cur = [], start
+    while cur <= end:
+        if basis == "Daily":
+            nxt = cur
+        elif basis == "Weekly":
+            nxt = cur + dt.timedelta(days=6)
+        else:
+            size = BASES[basis]
+            offset = (cur.month - fy_month) % size
+            first = shift_months(dt.date(cur.year, cur.month, 1), -offset)
+            nxt = shift_months(first, size) - dt.timedelta(days=1)
+        nxt = min(nxt, end)
+        out.append((cur, nxt))
+        cur = nxt + dt.timedelta(days=1)
+    return out
+
+def build_sub_records(rows, parts, ref, closing_override=None, closing_end=None):
+    """One saved-style record per sub-period. Opening balances chain from the previous closing; the last sub-period
+    closes on the reference period's closing balances, so the cut-up accounts tie to the annual ones."""
+    base = {"tax_rate": (ref or {}).get("tax_rate", 0), **{f"rate_{k}": (ref or {}).get(f"rate_{k}", v[1] * 100) for k, v in ASSETS.items()}}
+    opening = {k: (ref or {}).get(k, 0) for k in OPEN_KEYS}
+    records, audits = [], []
+    for i, (s, e) in enumerate(parts):
+        vals, _, audit = aggregate_book(rows, s, e, None)
+        vals.pop("cash", None)
+        rec = {**base, **opening, **vals, "months": months_from_days((e - s).days + 1), "start": s.isoformat(), "end": e.isoformat()}
+        if "c_oca" in vals:  # deposits / advances / committee paid add to receivables
+            rec["c_oca"] = opening.get("oca", 0) + vals["c_oca"]
+        for c, o in CLOSE_FROM_OPEN.items():
+            rec.setdefault(c, rec.get(o, 0))
+        for k in list(EXTRACT_FIELDS) + ["disp_proceeds"]:
+            rec.setdefault(k, 0)
+        last = i == len(parts) - 1
+        if last and ref and closing_end:
+            for c in CLOSE_FROM_OPEN:
+                rec[c] = ref.get(c, rec[c])
+        over = (closing_override or {}).get(e.isoformat())
+        if over:
+            rec.update({k: v for k, v in over.items() if v is not None})
+        records.append(rec)
+        audits.append(audit)
+        opening = next_opening(rec)
+    return records, audits
+
+def page_periods(co):
+    hero("📆 Period reports", "Cut a daily roznamcha into weekly, monthly, quarterly, half-yearly or annual accounts.")
+    rows = ledger_rows(co)
+    if not rows:
+        st.info("No day-by-day entries are stored yet. In Data entry, upload your roznamcha (PDF, photo or Excel), read it and "
+                "press Save: the daily entries are then kept here so they can be cut into any period.")
+        return
+    first, last = dt.date.fromisoformat(rows[0]["date"]), dt.date.fromisoformat(rows[-1]["date"])
+    st.markdown(f'<div class="periodbar data"><span class="pchip">Daily book on file</span> <b>{first:%d %b %Y} – {last:%d %b %Y}</b>'
+                f' &nbsp;·&nbsp; {len(rows):,} entries &nbsp;·&nbsp; {len({r["date"] for r in rows})} days with entries</div>',
+                unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    basis = c1.selectbox("Show my accounts by", list(BASES), index=2, key="pr_basis")
+    d_from = c2.date_input("From", first, min_value=first, max_value=last, key="pr_from", format="DD/MM/YYYY")
+    d_to = c3.date_input("To", last, min_value=first, max_value=last, key="pr_to", format="DD/MM/YYYY")
+    fy = st.selectbox("Financial year starts in", ["January", "July"], key="pr_fy",
+                      help="Quarters, half-years and years follow this. Pakistan: July-June for companies, January-December is common for traders.")
+    if d_to < d_from:
+        st.error("'To' must be after 'From'.")
+        return
+    parts = split_range(d_from, d_to, basis, 1 if fy == "January" else 7)
+    if len(parts) > 400:
+        st.warning("That is more than 400 columns. Choose a longer basis such as Weekly or Monthly.")
+        return
+    days = (d_to - d_from).days + 1
+    st.markdown(f'<div class="periodbar"><span class="pchip">{basis}</span> <b>{d_from:%d %b %Y} – {d_to:%d %b %Y}</b> &nbsp;·&nbsp; '
+                f'{len(parts)} {basis.lower()} period(s) from {days} day(s). Whole period = {period_name(days)}.</div>', unsafe_allow_html=True)
+    short = [f"{s:%d %b %y}" if basis in ("Daily", "Weekly") else (f"{s:%b %Y}" if basis == "Monthly" else f"{s:%b %y}–{e:%b %y}")
+             for s, e in parts]
+    short = [x if len(parts) == 1 or short.count(x) == 1 else f"{x} ({i + 1})" for i, x in enumerate(short)]
+
+    # reference period: a saved period that matches the range (gives opening and closing balances)
+    saved = [co["periods"][k] for k in sorted(co["periods"])]
+    ref = next((p for p in saved if p.get("start") == d_from.isoformat() and p["end"] == d_to.isoformat()), None)
+    if ref is None:
+        ref = next((p for p in reversed(saved) if p.get("start") and p["start"] <= d_from.isoformat() and p["end"] >= d_to.isoformat()), None)
+    exact = ref is not None and ref.get("start") == d_from.isoformat() and ref["end"] == d_to.isoformat()
+    if ref is None:
+        st.info("No saved period covers these dates, so opening balances start at zero. Save the period in Data entry for "
+                "exact opening and closing balances.")
+    elif not exact:
+        st.caption("Opening balances come from the saved period that contains these dates; closing balances are carried forward.")
+
+    key = f"pr_close_{basis}_{d_from}_{d_to}"
+    with st.expander("✏️ Month-end stock, receivables and payables (optional but makes the balance sheet more accurate)"):
+        st.caption("Your cash book does not show stock, customers owing you or suppliers you owe. Leave blank and they stay "
+                   "unchanged until the last period, which uses your saved closing balances. Fill what you know.")
+        import pandas as pd
+        table = pd.DataFrame({"Period": short, "Closing stock": [None] * len(parts), "Closing receivables": [None] * len(parts),
+                              "Closing payables": [None] * len(parts)})
+        edited = st.data_editor(table, hide_index=True, disabled=["Period"], key=key, width="stretch")
+    override = {}
+    for (s, e), (_, row) in zip(parts, edited.iterrows()):
+        o = {}
+        for col, k in (("Closing stock", "c_inv"), ("Closing receivables", "c_ar"), ("Closing payables", "c_ap")):
+            v = row[col]
+            if v is not None and v == v:
+                o[k] = float(v)
+        if o:
+            override[e.isoformat()] = o
+    records, audits = build_sub_records(rows, parts, ref, override, True)
+    results = [compute(r) for r in records]
+    whole_vals, _, whole_audit = aggregate_book(rows, d_from, d_to, None)
+    whole_vals.pop("cash", None)
+    flow_keys = [k for k in EXTRACT_FIELDS if k not in OPEN_KEYS and not k.startswith(("cost_", "accdep_", "c_", "rate_"))] + ["disp_proceeds"]
+    whole = {**records[0], **{k: 0 for k in flow_keys}, **whole_vals, "months": months_from_days(days),
+             "start": d_from.isoformat(), "end": d_to.isoformat()}
+    for c in CLOSE_FROM_OPEN:
+        whole[c] = records[-1][c]
+    total = compute(whole)
+
+    # ---- corroboration: inputs must agree with outputs ----
+    checks = []
+    sub_sales = sum(r["sales"] for r in results)
+    checks.append(("Sum of the sub-period sales = sales of the whole period", abs(sub_sales - total["sales"]) < 1,
+                   f"{rs(sub_sales)} vs {rs(total['sales'])}"))
+    for lab, key_ in (("purchases", "purchases"), ("administrative expenses", "admin"), ("drawings", "drawings")):
+        a, b = sum(r[key_] for r in results), total[key_]
+        checks.append((f"Sum of sub-period {lab} = whole period", abs(a - b) < 1, f"{rs(a)} vs {rs(b)}"))
+    checks.append(("Closing cash of the last sub-period = closing cash of the whole period",
+                   abs(results[-1]["cash"] - total["cash"]) < 1, f"{rs(results[-1]['cash'])} vs {rs(total['cash'])}"))
+    if whole_audit.get("book_adjusted") is not None:
+        gap = total["cash"] - whole_audit["book_adjusted"]
+        checks.append(("Cash agrees with the book's own closing balance (after bank movements)", abs(gap) < 1,
+                       f"{rs(total['cash'])} vs {rs(whole_audit['book_adjusted'])}"))
+    if exact:
+        checks.append(("Whole-period sales agree with the saved annual statements", abs(compute(ref)["sales"] - total["sales"]) < 1,
+                       f"{rs(compute(ref)['sales'])} vs {rs(total['sales'])}"))
+    dep_gap = sum(r["profit"] for r in results) - total["profit"]
+    checks.append(("Profit: sub-periods vs whole period (differs only by depreciation timing and tax)", abs(dep_gap) <= max(
+        abs(sum(r["dep"] for r in results) - total["dep"]) + abs(sum(r["tax"] for r in results) - total["tax"]) + 1, 1),
+        f"difference {rs(dep_gap)}"))
+    with st.expander(f"✅ Corroboration: do the {basis.lower()} accounts agree with the whole period?",
+                     expanded=not all(ok for _, ok, _ in checks)):
+        for lab, ok, detail in checks:
+            st.markdown(f"{'✅' if ok else '❌'} **{lab}**: {detail}")
+    uncl = whole_audit.get("uncategorised", 0)
+    if uncl:
+        st.warning(f"{uncl} entries (Rs {whole_audit['unclassified_total']:,.0f}) were unclassified and are included as other expense / income.")
+
+    cards([(f"Sales ({period_name(days)})", rs(total["sales"])), ("Net profit", rs(total["profit"])),
+           ("Closing cash", rs(total["cash"])), (f"{basis} periods", str(len(parts)))])
+    # ---- charts ----
+    import plotly.graph_objects as go_
+    fig = go_.Figure()
+    fig.add_bar(x=short, y=[r["sales"] for r in results], name="Sales (Amount in Rs)", marker_color=PALETTE[0])
+    fig.add_bar(x=short, y=[r["profit"] for r in results], name="Net profit (Amount in Rs)", marker_color=PALETTE[1])
+    fig.add_scatter(x=short, y=[r["cash"] for r in results], name="Closing cash (Amount in Rs)", mode="lines+markers", line=dict(color=PALETTE[2]))
+    fig.update_xaxes(type="category")
+    chart(fig, f"{basis} sales, profit and cash", 380)
+
+    # ---- statements ----
+    per_page = 12
+    pages_n = max(-(-len(parts) // per_page), 1)
+    pg = 0
+    if pages_n > 1:
+        pg = st.selectbox("Columns shown", range(pages_n), format_func=lambda i: f"{short[i * per_page]} … {short[min((i + 1) * per_page, len(parts)) - 1]}",
+                          key="pr_page")
+    sl = slice(pg * per_page, (pg + 1) * per_page)
+    res_show, hdr_show = results[sl] + [total], short[sl] + [f"Whole period ({period_name(days)})"]
+    tabs = st.tabs(["Profit & loss", "Balance sheet", "Cash flow"])
+    for tab, spec in zip(tabs, (PL, BS, CF)):
+        with tab:
+            show(statement(spec, res_show, hdr_show))
+    pick = st.selectbox("Fixed-asset schedule for", ["Whole period"] + short, key="pr_fa")
+    show(fa_schedule(total if pick == "Whole period" else results[short.index(pick)]))
+
+    # ---- Excel ----
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+    ws.append([f"{co['name']} | {basis} accounts | {d_from:%d %b %Y} to {d_to:%d %b %Y} | Amount in Rs"])
+    ws.append(["Period", "From", "To", "Days", "Sales", "Cost of sales", "Gross profit", "Operating expenses", "Net profit", "Closing cash"])
+    for lab, rec, r in zip(short, records, results):
+        ws.append([lab, rec["start"], rec["end"], r["days"], round(r["sales"]), round(r["cogs"]), round(r["gross"]),
+                   round(r["admin"] + r["selling"] + r["dep_other"]), round(r["profit"]), round(r["cash"])])
+    ws.append(["Whole period", d_from.isoformat(), d_to.isoformat(), days, round(total["sales"]), round(total["cogs"]), round(total["gross"]),
+               round(total["admin"] + total["selling"] + total["dep_other"]), round(total["profit"]), round(total["cash"])])
+    for cell in ws[2]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="0B3D91")
+    for name, spec in (("Profit and loss", PL), ("Balance sheet", BS), ("Cash flow", CF)):
+        w2 = wb.create_sheet(name)
+        for row in statement(spec, results + [total], short + ["Whole period"]):
+            w2.append([str(x).lstrip("*") for x in row])
+    w3 = wb.create_sheet("Corroboration")
+    w3.append(["Check", "Result", "Detail"])
+    for lab, ok, detail in checks:
+        w3.append([lab, "PASS" if ok else "CHECK", detail])
+    for sh in wb.worksheets:
+        sh.column_dimensions["A"].width = 42
+    buf = io.BytesIO()
+    wb.save(buf)
+    st.download_button(f"⬇️ Download {basis.lower()} accounts (Excel)", buf.getvalue(),
+                       f"{co['name']}_{basis}_accounts.xlsx".replace(" ", "_"),
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.caption("Stock, receivables and payables are not in a cash book, so they stay as opening until the last period unless you fill them. "
+               "Depreciation is charged on each period's opening value, so profit can differ slightly from a single annual run. " + NOTE)
+
+
 def borrowing_inputs():
     c1, c2, c3 = st.columns(3)
     return (c1.slider("Expected sales growth %", -20, 100, 15),
@@ -2584,7 +3302,7 @@ def show_assessment(x):
 def page_borrowing(co):
     st.header("🏦 Bank borrowing needs")
     records, results, labels = load_records(co)
-    st.write(f"Based on the period ending **{labels[-1]}** ({results[-1]['months']} months, annualised).")
+    st.write(f"Based on the period ending **{labels[-1]}** ({period_name(results[-1]['days'])}, annualised).")
     show_assessment(assess_record(results[-1], *borrowing_inputs()))
     st.subheader("Term loan capacity")
     c1, c2 = st.columns(2)
@@ -2835,10 +3553,14 @@ def page_advisor(db, cid, co, can_edit):
                 db.update(lambda d, name=name: d["companies"][cid]["docs"].pop(name, None))
                 st.rerun()
     if co["periods"]:
-        records, results, _ = load_records(co)
-        total, grade, _, gaps = bank_ready_score(records)
-        facts = figures_text(results[-1], assess_record(results[-1], 15, 20, 25))
-        facts += f" Bank-Ready Score {total}/100 ({grade}). Open questions: {gaps}"
+        try:
+            records, results, _ = load_records(co)
+            total, grade, _, gaps = bank_ready_score(records)
+            facts = figures_text(results[-1], assess_record(results[-1], 15, 20, 25))
+            facts += f" Bank-Ready Score {total}/100 ({grade}). Open questions: {gaps}"
+        except Exception as e:  # never let a figure problem stop the advisor
+            facts = "Figures could not be summarised (" + type(e).__name__ + ")."
+            st.caption("Some saved figures could not be summarised for the advisor; answers use the knowledge base only.")
     else:
         facts = "No figures saved yet."
     history = st.session_state.setdefault(f"chat_{cid}", [])
@@ -2849,8 +3571,12 @@ def page_advisor(db, cid, co, can_edit):
         st.chat_message(who).markdown(text)
     if q:
         st.chat_message("user").markdown(q)
-        with st.spinner("Searching and answering..."):
-            answer, hits = rag_answer(q, co, facts)
+        try:
+            with st.spinner("Searching and answering..."):
+                answer, hits = rag_answer(q, co, facts)
+        except Exception as e:
+            st.error(f"The advisor could not answer: {type(e).__name__}: {str(e)[:200]}")
+            answer, hits = "", []
         if answer:
             st.chat_message("assistant").markdown(answer)
             history += [("user", q), ("assistant", answer)]
@@ -2875,6 +3601,54 @@ def page_admin(db, me):
         if c2.button("Reset password", width="stretch") and len(pw) >= 8:
             db.update(lambda d: d["users"][u].update(new_credentials(pw)))
             st.success("Password reset.")
+
+# ───────────────────────── 11D. NAVIGATION (Home, Back, tiles) ─────────────────────────
+def _go_home():
+    st.session_state["menu"] = st.session_state["_pages"][0]
+
+def _go_back():
+    hist = st.session_state.get("hist", [])
+    if hist:
+        target = hist.pop()
+        st.session_state["menu"], st.session_state["_cur"], st.session_state["_nav_skip"] = target, target, True
+
+def _go_page(name):
+    st.session_state["menu"] = name
+
+def nav_bar(where, page):
+    """Home and Back buttons at the top and bottom of every page."""
+    c1, c2, c3 = st.columns([1, 1, 4])
+    c1.button("🏠 Home", key=f"nav_home_{where}", on_click=_go_home, disabled="Home" in page, width="stretch")
+    c2.button("⬅️ Back", key=f"nav_back_{where}", on_click=_go_back, disabled=not st.session_state.get("hist"), width="stretch")
+
+HOME_TILES = [("📝 Data entry", "Upload roznamcha, khata, Excel or PDF, or type figures", "#2563EB"),
+              ("📆 Period reports", "Daily book into weekly, monthly, quarterly, half-yearly and annual accounts", "#7C3AED"),
+              ("📑 Statements", "Profit and loss, balance sheet, cash flow, fixed assets", "#059669"),
+              ("📊 Dashboard", "Graphs, trends and commentary", "#D97706"),
+              ("🧮 Ratios", "Liquidity, solvency, activity and more", "#DB2777"),
+              ("🏅 Credit rating", "Rating A to E with the reasons", "#0891B2"),
+              ("🏦 Borrowing needs", "How much finance the business can justify", "#DC2626"),
+              ("📦 Bank documents", "Bank-ready PDF and Excel pack", "#2563EB")]
+
+def page_home(co, info):
+    hero("🏠 Home", "Your khata. Your bank file.")
+    st.markdown(f"#### Welcome, {escape(info['name'])}")
+    if co:
+        n = len(co["periods"])
+        st.markdown(f'<div class="periodbar"><span class="pchip">{escape(co["name"])}</span> {n} saved period(s)'
+                    + (f' · latest: <b>{escape(period_label(co["periods"][max(co["periods"])]))}</b>' if n else " · start with Data entry")
+                    + "</div>", unsafe_allow_html=True)
+    else:
+        st.info("Add a business first (My businesses).")
+    pages = st.session_state.get("_pages", [])
+    cols = st.columns(4)
+    for i, (name, text, colour) in enumerate(HOME_TILES):
+        target = next((p for p in pages if name.split(" ", 1)[1] in p), None)
+        if not target:
+            continue
+        with cols[i % 4]:
+            st.markdown(f'<div class="kpi" style="background:{colour}"><b>{name}</b><small>{text}</small></div>', unsafe_allow_html=True)
+            st.button("Open", key=f"home_{i}", on_click=_go_page, args=(target,), width="stretch")
 
 # ───────────────────────── 12. MAIN ─────────────────────────
 def main():
@@ -2929,54 +3703,84 @@ def main():
                     db.update(lambda d: d["companies"].pop(cid, None))
                     st.rerun()
         st.caption("More details (address, email, sharing) are under My businesses.")
-    pages = ["🏢 My businesses", "📝 Data entry", "📊 Dashboard", "📑 Statements", "🧮 Ratios",
+    pages = ["🏠 Home", "🏢 My businesses", "📝 Data entry", "📊 Dashboard", "📑 Statements", "📆 Period reports", "🧮 Ratios",
              "🔬 Analysis", "🏅 Credit rating", "🎯 Bank-Ready Score", "🏦 Borrowing needs", "⚡ Quick estimate", "🔮 Forecast",
              "📦 Bank documents", "🤖 RAG advisor", "🔌 Integrations"]
     if info["role"] == "Admin":
         pages.append("🛡️ Admin")
-    page = st.sidebar.radio("Menu", pages)
+    if st.session_state.get("menu") not in pages:
+        st.session_state["menu"] = pages[0]
+    st.sidebar.markdown("**Menu**")
+    page = st.sidebar.radio("Menu", pages, key="menu", label_visibility="collapsed")
+    hist = st.session_state.setdefault("hist", [])
+    if st.session_state.get("_cur") not in (None, page):
+        if not st.session_state.pop("_nav_skip", False):
+            hist.append(st.session_state["_cur"])
+            del hist[:-30]
+    st.session_state.pop("_nav_skip", None)
+    st.session_state["_cur"] = page
+    st.session_state["_pages"] = pages
+    if cid and mine[cid]["periods"]:
+        st.session_state["_period"] = period_label(mine[cid]["periods"][max(mine[cid]["periods"])])
+    else:
+        st.session_state["_period"] = ""
+    nav_bar("top", page)
     if st.sidebar.button("Sign out", width="stretch"):
         st.session_state.clear()
         st.rerun()
     if not db.github:
         st.sidebar.warning("Test mode: data is saved on this computer only.")
 
-    if "businesses" in page:
-        page_companies(db, user)
-    elif "Quick" in page:
-        page_quick()
-    elif "Admin" in page:
-        page_admin(db, user)
-    elif not cid:
-        st.info("Add a business first (My businesses), or ask an owner to share one with you.")
-    else:
-        co = mine[cid]
-        can_edit = info["role"] != "Banker" and access_level(co, user, info["role"]) in ("owner", "editor")
-        if "Data entry" in page:
-            page_entry(db, cid, co, can_edit)
-        elif "RAG" in page:
-            page_advisor(db, cid, co, can_edit)
-        elif not co["periods"]:
-            st.info("No figures yet. Go to Data entry and save the first period.")
-        elif "Credit rating" in page:
-            page_rating(db, cid, co, can_edit or info["role"] == "Admin")
-        elif "Integrations" in page:
-            page_integrations(db, cid, co)
-        elif "Analysis" in page:
-            page_analysis(co)
-        elif "Dashboard" in page:
-            page_dashboard(db, co)
-        elif "Statements" in page:
-            page_statements(co)
-        elif "Ratios" in page:
-            page_ratios(co)
-        elif "Borrowing" in page:
-            page_borrowing(co)
-        elif "Forecast" in page:
-            page_forecast(db, cid, co)
-        elif "Score" in page:
-            page_score(co)
+    try:
+        if "Home" in page:
+            page_home(mine.get(cid), info)
+        elif "businesses" in page:
+            page_companies(db, user)
+        elif "Quick" in page:
+            page_quick()
+        elif "Admin" in page:
+            page_admin(db, user)
+        elif not cid:
+            st.info("Add a business first (My businesses), or ask an owner to share one with you.")
         else:
-            page_documents(db, cid, co)
+            co = mine[cid]
+            can_edit = info["role"] != "Banker" and access_level(co, user, info["role"]) in ("owner", "editor")
+            if "Data entry" in page:
+                page_entry(db, cid, co, can_edit)
+            elif "RAG" in page:
+                page_advisor(db, cid, co, can_edit)
+            elif "Period reports" in page:
+                page_periods(co)
+            elif not co["periods"]:
+                st.info("No figures yet. Go to Data entry and save the first period.")
+            elif "Credit rating" in page:
+                page_rating(db, cid, co, can_edit or info["role"] == "Admin")
+            elif "Integrations" in page:
+                page_integrations(db, cid, co)
+            elif "Analysis" in page:
+                page_analysis(co)
+            elif "Dashboard" in page:
+                page_dashboard(db, co)
+            elif "Statements" in page:
+                page_statements(co)
+            elif "Ratios" in page:
+                page_ratios(co)
+            elif "Borrowing" in page:
+                page_borrowing(co)
+            elif "Forecast" in page:
+                page_forecast(db, cid, co)
+            elif "Score" in page:
+                page_score(co)
+            else:
+                page_documents(db, cid, co)
+    except Exception as e:
+        if any(w in type(e).__name__ for w in ("Rerun", "Stop", "ScriptControl")):
+            raise
+        import traceback
+        st.error(f"This page hit a problem: {type(e).__name__}: {str(e)[:300]}. Your saved data is safe. "
+                 "Press Home, or send this message and the details below to the developer.")
+        with st.expander("Technical details"):
+            st.code(traceback.format_exc()[-2500:])
+    nav_bar("bottom", page)
 
 main()
