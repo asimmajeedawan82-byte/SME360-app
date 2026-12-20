@@ -206,18 +206,19 @@ def login_screen(db):
             role = st.selectbox("I am a", ["SME Owner", "Accountant", "Banker"])
             p = st.text_input("Password (8+ characters)", type="password")
             p2 = st.text_input("Repeat password", type="password")
-            code = st.text_input("Invite code / admin code (if you were given one)", type="password")
+            with st.expander("Administrator setup (app owner only)"):
+                code = st.text_input("Admin code", type="password")
             if st.form_submit_button("Create account", width="stretch", type="primary"):
                 is_admin = u == secret("ADMIN_USERNAME", "admin").lower()
-                needed = secret("ADMIN_CODE") if is_admin else secret("SIGNUP_CODE")
+                needed = secret("ADMIN_CODE") if is_admin else ""
                 if not re.fullmatch(r"[a-z0-9_.]{3,30}", u) or not name:
                     st.error("Enter your name and a username of 3-30 letters, numbers, _ or .")
                 elif len(p) < 8 or p != p2:
                     st.error("Passwords must match and have at least 8 characters.")
                 elif u in db.data["users"]:
                     st.error("That username is taken.")
-                elif (is_admin and not needed) or (needed and not hmac.compare_digest(code, needed)):
-                    st.error("Invalid code.")
+                elif is_admin and (not needed or not hmac.compare_digest(code, needed)):
+                    st.error("That username is reserved. Please choose another.")
                 else:
                     record = {"name": name, "role": "Admin" if is_admin else role,
                               "active": True, **new_credentials(p)}
@@ -1807,6 +1808,19 @@ def apply_theme(dark):
     [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+5) label {{background:linear-gradient(90deg,#DB2777,#BE185D)}}
     [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n+6) label {{background:linear-gradient(90deg,#0891B2,#0E7490)}}
     [data-testid="stSidebar"] [data-testid="stRadioGroup"] > div:nth-child(7n) label {{background:linear-gradient(90deg,#DC2626,#B91C1C)}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"] {{min-height:3.4rem; border-radius:12px !important; margin:3px; border:2px solid transparent; box-shadow:0 3px 8px rgba(0,0,0,.2);
+        color:#fff !important; transition:transform .1s, filter .1s}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"] p {{color:#fff !important; font-size:1.1rem; font-weight:700}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:hover {{transform:translateY(-2px); filter:brightness(1.12)}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"][aria-checked="false"] {{opacity:.82}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"][aria-checked="true"] {{opacity:1; border-color:#fff; outline:3px solid #F59E0B; transform:translateY(-2px)}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n+1) {{background:linear-gradient(90deg,#2563EB,#1D4ED8) !important}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n+2) {{background:linear-gradient(90deg,#7C3AED,#6D28D9) !important}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n+3) {{background:linear-gradient(90deg,#059669,#047857) !important}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n+4) {{background:linear-gradient(90deg,#D97706,#B45309) !important}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n+5) {{background:linear-gradient(90deg,#DB2777,#BE185D) !important}}
+    [data-testid="stButtonGroup"] button[data-variant="segmented_control"]:nth-of-type(6n) {{background:linear-gradient(90deg,#0891B2,#0E7490) !important}}
+
     [data-testid="stSidebar"] {{min-width:300px}}
     .tbl {{overflow-x:auto; margin-bottom:18px}}
     .tbl table {{width:100%; border-collapse:collapse; background:{card}; color:{text}; font-size:.9rem}}
@@ -3615,6 +3629,39 @@ def _go_back():
 def _go_page(name):
     st.session_state["menu"] = name
 
+MENU_GROUPS = [("🏠 Home", ["🏠 Home"]),
+               ("📥 My data", ["🏢 My businesses", "📝 Data entry"]),
+               ("📑 Reports", ["📑 Statements", "📆 Period reports", "📊 Dashboard", "🧮 Ratios", "🔬 Analysis"]),
+               ("🎯 Insights", ["🏅 Credit rating", "🎯 Bank-Ready Score", "🏦 Borrowing needs", "⚡ Quick estimate", "🔮 Forecast"]),
+               ("🏦 Bank and help", ["📦 Bank documents", "🤖 RAG advisor", "🔌 Integrations"]),
+               ("🛡️ Admin", ["🛡️ Admin"])]
+
+def top_menu(pages):
+    """Two-level menu across the top of the page: a section, then the pages inside it. No scrolling a long list."""
+    groups = [(g, [x for x in items if x in pages]) for g, items in MENU_GROUPS]
+    groups = [(g, items) for g, items in groups if items]
+    names = [g for g, _ in groups]
+    menu = st.session_state.get("menu", pages[0])
+    cur = next((g for g, items in groups if menu in items), names[0])
+    if st.session_state.get("_sync") != menu:          # a button elsewhere moved us: make the controls follow
+        st.session_state["grp"], st.session_state[f"sub_{cur}"] = cur, menu
+        st.session_state["_sync"] = menu
+    st.markdown('<div class="topmenu-mark"></div>', unsafe_allow_html=True)
+    grp = st.segmented_control("Section", names, key="grp", label_visibility="collapsed", width="stretch")
+    if grp and grp != cur:
+        items = dict(groups)[grp]
+        target = st.session_state.get(f"last_{grp}")
+        st.session_state["menu"] = target if target in items else items[0]
+        st.rerun()
+    items = dict(groups)[cur]
+    if len(items) > 1:
+        sub = st.segmented_control("Page", items, key=f"sub_{cur}", label_visibility="collapsed", width="stretch")
+        if sub and sub != menu:
+            st.session_state["menu"] = sub
+            st.rerun()
+    st.session_state[f"last_{cur}"] = menu
+    return menu
+
 def nav_bar(where, page):
     """Home and Back buttons at the top and bottom of every page."""
     c1, c2, c3 = st.columns([1, 1, 4])
@@ -3710,8 +3757,7 @@ def main():
         pages.append("🛡️ Admin")
     if st.session_state.get("menu") not in pages:
         st.session_state["menu"] = pages[0]
-    st.sidebar.markdown("**Menu**")
-    page = st.sidebar.radio("Menu", pages, key="menu", label_visibility="collapsed")
+    page = top_menu(pages)
     hist = st.session_state.setdefault("hist", [])
     if st.session_state.get("_cur") not in (None, page):
         if not st.session_state.pop("_nav_skip", False):
